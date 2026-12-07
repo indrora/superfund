@@ -2,6 +2,7 @@ package functl
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/mirror"
 	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/store"
 )
 
 // fakeMirrors records what functl asks of the mirror service.
@@ -23,6 +25,9 @@ type fakeMirrors struct {
 	forgot []string
 	cfg    func() *config.Config
 	syncCh chan string
+	// lastError and syncErr stand in for what a hostile upstream can say.
+	lastError string
+	syncErr   error
 }
 
 func (f *fakeMirrors) SyncNow(_ context.Context, name string, _ events.Actor) (events.MirrorSyncData, error) {
@@ -33,13 +38,20 @@ func (f *fakeMirrors) SyncNow(_ context.Context, name string, _ events.Actor) (e
 	case f.syncCh <- name:
 	default:
 	}
+	if f.syncErr != nil {
+		return events.MirrorSyncData{}, f.syncErr
+	}
 	return events.MirrorSyncData{Added: []string{"main"}, Duration: "1s"}, nil
 }
 
 func (f *fakeMirrors) List() []mirror.Status {
 	var out []mirror.Status
 	for _, m := range f.cfg().Repos.Mirror {
-		out = append(out, mirror.Status{Config: m})
+		st := mirror.Status{Config: m}
+		if f.lastError != "" {
+			st.State.LastAttempt, st.State.LastError = time.Now(), f.lastError
+		}
+		out = append(out, st)
 	}
 	return out
 }
@@ -163,5 +175,65 @@ func TestMirrorCommands(t *testing.T) {
 
 	if out := fx.ok("status"); !strings.Contains(out, "0 configured") {
 		t.Errorf("status:\n%s", out)
+	}
+}
+
+// Outside text (ref names, upstream errors, stored descriptions) must never
+// reach the admin's terminal with its control characters intact, whichever
+// command prints it and whether it lands on stdout or stderr.
+func TestOutputIsTerminalSafe(t *testing.T) {
+	fx, fm, _ := newMirrorFixture(t)
+	const esc = string(rune(0x1b))
+	evil := esc + "]0;pwned" + string(rune(7)) + esc + "[2J"
+
+	ev, err := events.New(events.TypePush, "upstream", events.SystemActor, events.PushData{
+		Commands: []events.RefUpdate{{Ref: "refs/heads/" + evil, Old: "0", New: "1", Kind: "create"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.b.Bus.Publish(ev); err != nil {
+		t.Fatal(err)
+	}
+	// A description stored before validation existed, written past it.
+	meta, err := fx.b.Repos.Get("upstream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.Description = evil
+	if err := fx.b.Store.Put(store.KeyRepoMeta("upstream"), meta, 0); err != nil {
+		t.Fatal(err)
+	}
+	fm.lastError = "upstream said " + evil
+	fm.syncErr = errors.New("upstream said " + evil)
+
+	check := func(what, out string) {
+		t.Helper()
+		if strings.ContainsRune(out, 0x1b) || strings.ContainsRune(out, 7) {
+			t.Errorf("%s printed a raw control character:\n%q", what, out)
+		}
+		if !strings.Contains(out, "?]0;pwned??[2J") {
+			t.Errorf("%s doesn't show the defused text:\n%q", what, out)
+		}
+	}
+	check("log", fx.ok("log", "upstream"))
+	check("mirror list", fx.ok("mirror", "list"))
+	check("repo list", fx.ok("repo", "list"))
+	check("repo show", fx.ok("repo", "show", "upstream"))
+	_, errs, _ := fx.run("mirror", "sync", "upstream")
+	check("mirror sync error", errs)
+}
+
+func TestTerminalSafe(t *testing.T) {
+	for in, want := range map[string]string{
+		"plain\ttab\nnewline": "plain\ttab\nnewline",
+		"cr\rover":            "cr?over",
+		"c1 \u009b2J":         "c1 ?2J",
+		"raw \x9b byte":       "raw \ufffd byte",
+		"bidi \u202eevil":     "bidi ?evil",
+		"del \x7f":            "del ?",
+	} {
+		if got := terminalSafe(in); got != want {
+			t.Errorf("terminalSafe(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

@@ -188,12 +188,12 @@ func (c *call) printEventLong(ev events.Event) {
 	if ev.Actor.RemoteAddr != "" {
 		c.printf(" from %s", ev.Actor.RemoteAddr)
 	}
-	c.printf("  [%s]\n    %s\n", ev.ID, terminalSafe(ev.Summary()))
+	c.printf("  [%s]\n    %s\n", ev.ID, ev.Summary())
 	var d events.HookRunData
 	switch {
 	case ev.Type == events.TypeHookRun && ev.Decode(&d) == nil:
 		if d.Error != "" {
-			c.printf("    error: %s\n", terminalSafe(d.Error))
+			c.printf("    error: %s\n", d.Error)
 		}
 		out := strings.TrimRight(d.Output, "\r\n")
 		if out == "" {
@@ -201,27 +201,13 @@ func (c *call) printEventLong(ev events.Event) {
 		}
 		for line := range strings.SplitSeq(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
 			if out != "" {
-				c.printf("    | %s\n", terminalSafe(line))
+				c.printf("    | %s\n", line)
 			}
 		}
 	case len(ev.Data) > 0:
-		c.printf("    %s\n", terminalSafe(string(ev.Data)))
+		c.printf("    %s\n", string(ev.Data))
 	}
 	c.printf("\n")
-}
-
-// terminalSafe replaces control characters (escape sequences included) so
-// text a pusher controls, like hook output, can't drive the admin's terminal.
-func terminalSafe(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r == '\t' {
-			return r
-		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
-			return '?'
-		}
-		return r
-	}, s)
 }
 
 func actor(a events.Actor) string {

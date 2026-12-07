@@ -16,6 +16,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"charm.land/log/v2"
 	"github.com/indrora/superfund/internal/config"
@@ -125,6 +126,10 @@ func New(b Backend) *Functl {
 
 // Run executes one functl command line (without the leading "functl").
 func (f *Functl) Run(ctx context.Context, id githost.Identity, args []string, stdout, stderr io.Writer) int {
+	// Everything functl prints goes through terminalSafe, so no command can
+	// forget to defuse the outside text it shows (ref names, descriptions,
+	// key comments, mirror and hook errors).
+	stdout, stderr = safeWriter{stdout}, safeWriter{stderr}
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		f.help(stdout, args)
 		return 0
@@ -186,6 +191,35 @@ func (f *Functl) help(w io.Writer, args []string) {
 }
 
 // --- helpers ------------------------------------------------------------
+
+// safeWriter passes text through terminalSafe on its way to the admin's
+// terminal. fmt.Fprintf writes once per call and tabwriter writes whole
+// cells, so a multi-byte character is never split across Writes.
+type safeWriter struct{ w io.Writer }
+
+func (s safeWriter) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(s.w, terminalSafe(string(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// terminalSafe replaces control characters other than newline and tab with
+// '?', so text a pusher or upstream controls can't send escape sequences to
+// the admin's terminal: ESC and the C1 controls start them, CR overwrites
+// lines, bidi controls disguise text. Bytes that aren't valid UTF-8 (a raw
+// 0x9b is CSI to some terminals) come out as U+FFFD.
+func terminalSafe(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return '?'
+		}
+		return r
+	}, s)
+}
 
 func (c *call) printf(format string, args ...any) { fmt.Fprintf(c.out, format, args...) }
 
