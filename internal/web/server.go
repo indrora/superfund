@@ -54,8 +54,10 @@ type Options struct {
 	Archives *archive.Cache
 	// Search answers code searches; nil turns the search pages off.
 	Search Searcher
-	Config func() *config.Config
-	Log    *log.Logger
+	// MirrorInfo describes a configured mirror for its pages; optional.
+	MirrorInfo func(name string) (MirrorInfo, bool)
+	Config     func() *config.Config
+	Log        *log.Logger
 }
 
 // Server is the web UI.
@@ -109,6 +111,13 @@ func New(opts Options) (*Server, error) {
 	e.NoMethod(func(c *gin.Context) { c.String(http.StatusMethodNotAllowed, "method not allowed\n") })
 	s.engine = e
 	return s, nil
+}
+
+// MirrorInfo is what a mirror's pages show about its upstream.
+type MirrorInfo struct {
+	Upstream  string
+	LastSync  time.Time
+	LastError string
 }
 
 // Handler is the http.Handler to serve.

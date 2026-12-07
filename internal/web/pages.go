@@ -78,6 +78,7 @@ type repoPage struct {
 	Branches []refInfo
 	Tags     []refInfo
 	View     string // tree, blob, commits: where the ref picker should link
+	Mirror   *MirrorInfo
 }
 
 type crumb struct{ Name, Path string }
@@ -143,6 +144,11 @@ func (s *Server) openRepo(c *gin.Context, name, tab string) (*repoPage, *git.Rep
 		return nil, nil, false
 	}
 	p := &repoPage{base: s.base(name, "repos"), Repo: meta, Tab: tab}
+	if meta.Mirror && s.opts.MirrorInfo != nil {
+		if mi, ok := s.opts.MirrorInfo(name); ok {
+			p.Mirror = &mi
+		}
+	}
 	p.HTTPURL, p.SSHURL = s.cloneURLs(c, name)
 
 	h := c.Query("h")

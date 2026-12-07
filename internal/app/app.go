@@ -23,6 +23,7 @@ import (
 	"github.com/indrora/superfund/internal/functl"
 	"github.com/indrora/superfund/internal/githost"
 	"github.com/indrora/superfund/internal/keys"
+	"github.com/indrora/superfund/internal/mirror"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/search"
 	"github.com/indrora/superfund/internal/sshd"
@@ -41,17 +42,18 @@ const (
 
 // App is a running Superfund instance.
 type App struct {
-	Log    *log.Logger
-	Store  *store.Store
-	Events *events.Log
-	Bus    *events.Bus
-	Repos  *repo.Manager
-	Keys   *keys.File
-	Git    *githost.Service
-	SSH    *sshd.Server
-	Web    *web.Server
-	Search *search.Service
-	Functl *functl.Functl
+	Log     *log.Logger
+	Store   *store.Store
+	Events  *events.Log
+	Bus     *events.Bus
+	Repos   *repo.Manager
+	Keys    *keys.File
+	Git     *githost.Service
+	SSH     *sshd.Server
+	Web     *web.Server
+	Search  *search.Service
+	Mirrors *mirror.Service
+	Functl  *functl.Functl
 
 	started time.Time
 
@@ -120,6 +122,16 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 	if err != nil {
 		return nil, err
 	}
+	a.Mirrors, err = mirror.New(mirror.Options{
+		Repos:  a.Repos,
+		Store:  a.Store,
+		Bus:    a.Bus,
+		Config: a.Config,
+		Log:    logger.WithPrefix("mirror"),
+	})
+	if err != nil {
+		return nil, err
+	}
 	a.Functl = functl.New(functl.Backend{
 		Repos:   a.Repos,
 		Keys:    a.Keys,
@@ -132,6 +144,7 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 		Started: a.started,
 		Log:     logger.WithPrefix("functl"),
 		Search:  a.Search,
+		Mirrors: a.Mirrors,
 	})
 	a.SSH, err = sshd.New(sshd.Options{
 		Git:    a.Git,
@@ -156,8 +169,16 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 		Store:    a.Store,
 		Archives: archives,
 		Search:   a.Search,
-		Config:   a.Config,
-		Log:      logger.WithPrefix("web"),
+		MirrorInfo: func(name string) (web.MirrorInfo, bool) {
+			m, ok := a.Config().FindMirror(name)
+			if !ok {
+				return web.MirrorInfo{}, false
+			}
+			st, _ := a.Mirrors.State(name)
+			return web.MirrorInfo{Upstream: m.Upstream, LastSync: st.LastSuccess, LastError: st.LastError}, true
+		},
+		Config: a.Config,
+		Log:    logger.WithPrefix("web"),
 	})
 	if err != nil {
 		return nil, err
@@ -167,7 +188,7 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 		"keys", a.Keys.Set().Len(),
 		"admins", admins.Len(),
 		"mirrors", len(cfg.Repos.Mirror))
-	if len(cfg.Repos.PushMirror) > 0 {
+	if len(cfg.Repos.PushMirror) > 0 { // chain-push (§13)
 		logger.Warn("repos.push_mirror is configured but chain-push is not implemented yet; ignoring it",
 			"count", len(cfg.Repos.PushMirror))
 	}
@@ -248,6 +269,7 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	a.goLoop(func() { a.Store.RunGC(ctx, gcInterval) })
 	a.goLoop(func() { a.Search.Run(ctx) })
+	a.goLoop(func() { a.Mirrors.Run(ctx) })
 	a.goLoop(func() { a.purgeLoop(ctx) })
 
 	<-ctx.Done()

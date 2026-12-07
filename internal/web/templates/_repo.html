@@ -8,6 +8,9 @@
     {{- if eq .Repo.Visibility "unlisted"}} <span class="badge">unlisted</span>{{end}}
   </h1>
   {{with .Repo.Description}}<p class="desc">{{.}}</p>{{end}}
+  {{with .Mirror}}<p class="desc mirrorinfo">Mirror of <code>{{.Upstream}}</code>
+    {{- if not .LastSync.IsZero}} · synced {{template "time" .LastSync}}{{else}} · not synced yet{{end}}
+    {{- if .LastError}} · <span class="del" title="{{.LastError}}">last sync failed</span>{{end}}</p>{{end}}
 </div>
 <nav class="tabs">
   <a href="/repo/{{.Repo.Name}}{{.Q}}"{{if eq .Tab "code"}} aria-current="page"{{end}}>Code</a>
