@@ -142,3 +142,22 @@ type KeyData struct {
 	Fingerprint string `json:"fingerprint"`
 	Comment     string `json:"comment,omitempty"`
 }
+
+// MirrorSyncData is the payload of mirror.sync (§11.2 step 7). Ref lists hold
+// short names ("main", "v1.0"); preserved refs are listed as "<old> → <kept>".
+type MirrorSyncData struct {
+	Upstream   string   `json:"upstream,omitempty"` // credentials never included
+	Added      []string `json:"added,omitempty"`
+	Updated    []string `json:"updated,omitempty"`
+	Rewritten  []string `json:"rewritten,omitempty"`
+	Deleted    []string `json:"deleted,omitempty"`
+	Timestamps []string `json:"timestamps,omitempty"`
+	Head       string   `json:"head,omitempty"` // new HEAD branch, if it changed
+	Duration   string   `json:"duration"`
+	Error      string   `json:"error,omitempty"`
+}
+
+// Changed reports whether the sync changed any ref.
+func (d MirrorSyncData) Changed() bool {
+	return len(d.Added)+len(d.Updated)+len(d.Rewritten)+len(d.Deleted)+len(d.Timestamps) > 0 || d.Head != ""
+}

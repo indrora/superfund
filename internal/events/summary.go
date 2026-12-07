@@ -17,6 +17,11 @@ func (e Event) Summary() string {
 		if err := e.Decode(&d); err == nil {
 			return summarizePush(d)
 		}
+	case e.Type == TypeMirrorSync:
+		var d MirrorSyncData
+		if err := e.Decode(&d); err == nil {
+			return summarizeMirrorSync(d)
+		}
 	case e.Type == TypeKeyAdd || e.Type == TypeKeyDel:
 		var d KeyData
 		if err := e.Decode(&d); err == nil {
@@ -52,6 +57,30 @@ func summarizePush(d PushData) string {
 		s = "new repository; " + s
 	}
 	return s
+}
+
+func summarizeMirrorSync(d MirrorSyncData) string {
+	if d.Error != "" {
+		return "failed: " + d.Error
+	}
+	if !d.Changed() {
+		return "up to date (" + d.Duration + ")"
+	}
+	var parts []string
+	add := func(label string, refs []string) {
+		if len(refs) > 0 {
+			parts = append(parts, label+" "+strings.Join(refs, ", "))
+		}
+	}
+	add("added", d.Added)
+	add("updated", d.Updated)
+	add("rewritten", d.Rewritten)
+	add("deleted", d.Deleted)
+	add("timestamped", d.Timestamps)
+	if d.Head != "" {
+		parts = append(parts, "HEAD → "+d.Head)
+	}
+	return strings.Join(parts, "; ") + " (" + d.Duration + ")"
 }
 
 func summarizeChange(d ChangeData) string {
