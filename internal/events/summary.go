@@ -22,6 +22,16 @@ func (e Event) Summary() string {
 		if err := e.Decode(&d); err == nil {
 			return summarizeMirrorSync(d)
 		}
+	case e.Type == TypeHookRun:
+		var d HookRunData
+		if err := e.Decode(&d); err == nil {
+			return summarizeHookRun(d)
+		}
+	case e.Type == TypeHookSkipped:
+		var d HookSkipData
+		if err := e.Decode(&d); err == nil {
+			return fmt.Sprintf("%s at %s: %s not run (%s)", plumbing.ReferenceName(d.Ref).Short(), short(d.SHA), d.Script, d.Reason)
+		}
 	case e.Type == TypeKeyAdd || e.Type == TypeKeyDel:
 		var d KeyData
 		if err := e.Decode(&d); err == nil {
@@ -55,6 +65,19 @@ func summarizePush(d PushData) string {
 	s := strings.Join(parts, "; ")
 	if d.Created {
 		s = "new repository; " + s
+	}
+	return s
+}
+
+func summarizeHookRun(d HookRunData) string {
+	s := fmt.Sprintf("%s at %s: ", plumbing.ReferenceName(d.Ref).Short(), short(d.SHA))
+	switch {
+	case d.Error != "":
+		s += "failed to run: " + d.Error
+	case d.TimedOut:
+		s += "timed out after " + d.Duration
+	default:
+		s += fmt.Sprintf("exit %d in %s", d.Exit, d.Duration)
 	}
 	return s
 }

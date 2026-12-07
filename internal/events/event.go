@@ -157,6 +157,29 @@ type MirrorSyncData struct {
 	Error      string   `json:"error,omitempty"`
 }
 
+// HookRunData is the payload of hook.run (§9.2 step 6).
+type HookRunData struct {
+	Ref       string `json:"ref"`
+	SHA       string `json:"sha"`
+	Script    string `json:"script"`           // path in the tree, e.g. ".superfund/post-push"
+	Pusher    string `json:"pusher,omitempty"` // display name of whoever pushed
+	PushID    string `json:"push_id,omitempty"`
+	Exit      int    `json:"exit"` // -1 if the process never ran or was killed
+	Duration  string `json:"duration"`
+	TimedOut  bool   `json:"timed_out,omitempty"`
+	Output    string `json:"output,omitempty"`
+	Truncated int64  `json:"truncated,omitempty"` // output bytes dropped past max_output
+	Error     string `json:"error,omitempty"`     // checkout or start failure
+}
+
+// HookSkipData is the payload of hook.skipped: a hook existed but was not run.
+type HookSkipData struct {
+	Ref    string `json:"ref"`
+	SHA    string `json:"sha"`
+	Script string `json:"script,omitempty"`
+	Reason string `json:"reason"`
+}
+
 // Changed reports whether the sync changed any ref.
 func (d MirrorSyncData) Changed() bool {
 	return len(d.Added)+len(d.Updated)+len(d.Rewritten)+len(d.Deleted)+len(d.Timestamps) > 0 || d.Head != ""
