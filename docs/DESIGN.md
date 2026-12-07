@@ -318,48 +318,75 @@ rejected, and so are any metacharacters other than quoting.
 
 ## 7. Git protocol (go-git)
 
-All wire protocol work goes through `go-git/v5/plumbing/transport/server`, using a
-`server.Loader` that maps names to `storer.Storer`s through the repo manager.
-**go-git v6 is in beta. v1 targets v5 (currently v5.19.x)** and keeps the glue thin so it can
-move to v6 later, mainly for protocol v2.
+The wire protocol lives in `internal/gitproto`. It is built on go-git's `pktline`,
+`packfile`, `revlist` and `sideband` packages, but **not** on
+`plumbing/transport/server`. That package's upload-pack never reads the client's `have`
+lines, so every fetch would resend the whole history and real git clients can desync
+during negotiation. Its receive-pack also updates refs without checking their old values.
+**go-git v6 is in beta. v1 targets v5 (currently v5.19.x)**, and revisiting v6 for protocol
+v2 is still on the table.
+
+Capabilities advertised. Upload-pack: `ofs-delta`, `side-band-64k`, `side-band`,
+`no-progress`, `symref=HEAD:…`, `agent`. Receive-pack: `report-status`, `delete-refs`,
+`ofs-delta`, side-band, `no-thin`, `agent`. Not supported: protocol v2, `multi_ack`, shallow,
+`filter`, thin packs, `atomic`, push options, push certs.
 
 ### 7.1 Fetch (SSH and HTTP)
 
-1. Resolve the name. If it is missing or in trash, reply `repository not found`.
+1. Resolve the name. If it is missing or in trash, reply `repository "x" not found`.
 2. Over SSH the key was already authenticated, so read is allowed. Over HTTP anyone can
    read, and unlisted repos are still served.
-3. Run `NewUploadPackSession` → `AdvertisedReferences` → `UploadPack(req)`.
-4. Publish `fetch` **only to the process log**, not the event log. Clones were not chosen
-   for accounting.
+3. Advertise `refs/heads/*`, `refs/tags/*` (with peeled tags) and HEAD. Other refs, such as
+   `refs/superfund/*`, are never advertised. A `want` for anything not advertised is
+   refused.
+4. Negotiate in plain mode: `ACK` the first common commit, `NAK` at each flush until then,
+   and a final `NAK` after `done` only if nothing was common. Objects reachable from every
+   recognised `have` are left out of the pack. `shallow`/`deepen`/`filter` get an `ERR`
+   line.
+5. Publish `fetch` **only to the process log**, with wants, commons and object count. It
+   does not go to the event log, because clones were not chosen for accounting.
 
 ### 7.2 Push (SSH only)
 
 The order matters. Authorization happens **before** any objects are written.
 
-1. Resolve the name.
-   - Mirror → reject everyone, admins included: `mirror repositories are read-only`.
-   - Missing → it will be auto-created. Remember `created=true` but create nothing yet.
-2. Decode `packp.ReferenceUpdateRequest` from the session ourselves, so the ref commands can
-   be checked before the packfile is consumed.
-3. **Authorize** (§8). If that fails, send a report-status with `ng <ref> <reason>` for every
-   command, drain and discard the pack, and exit 1.
-4. If `created`: `git init --bare` (go-git `PlainInit(bare)`) under a per-name lock. Then
-   write `meta/repo/<name>`.
-5. Hand the request to `session.ReceivePack(ctx, req)`, which writes objects and updates
-   refs.
-6. If `created`, set HEAD to the first pushed branch, preferring `refs/heads/main`, then
-   `refs/heads/master`, then the first branch in the request. If only tags were pushed,
-   HEAD stays unborn, pointing at `refs/heads/main`.
-7. For each successful command, work out its kind: `create`, `delete`, `fast-forward` or
-   `force`. A non-ancestor update is a force push, found with an `IsAncestor` walk that is
-   bounded and times out to `force?` on huge histories.
-8. Bump `refgen/<name>` and publish one `push` event with all commands.
+1. Resolve the name. If it exists, apply the **repo-level** rules (§8: mirror, lock,
+   `.push-keys`) *before advertising refs*. A refusal is written to stderr as
+   `ERROR: …`, which git prints verbatim, and the session exits 1. No pack is ever sent.
+2. Advertise refs. A repo that doesn't exist yet is advertised as empty, from an in-memory
+   storer.
+3. Read the ref commands. An empty command list ("everything up-to-date") ends the
+   session.
+4. Apply the **per-ref** rules below. If every command is refused, the pack (if any) is
+   read and discarded so the client can receive its report, and the repo is not created.
+5. If the repo is missing, create it (`PlainInit`, bare, under the per-name lock). Two
+   simultaneous first pushes are fine: the loser uses the winner's repo.
+6. Store the pack (`packfile.UpdateObjectStorage`). Then branches must point at commits.
+7. Under the repo lock, apply each allowed command with **compare-and-set**: the ref's
+   current value must equal the client's old id (`stale info` otherwise), creates must not
+   exist yet, and deletes must match.
+8. If HEAD is unborn and this push created branches, point HEAD at `main`, else `master`,
+   else the first branch pushed. This also covers repos made by `functl repo create` and
+   repos where only tags were pushed before. If nothing landed in an auto-created repo, it
+   is removed again.
+9. For each successful command, work out its kind: `create`, `delete`, `ff` or `force`.
+   Tag moves are always `force`. Branch updates use a bounded ancestry walk (200k commits),
+   and if that hits its limit the kind is `force?`.
+10. Send report-status (over side-band when negotiated, with `remote: Created repository
+    x` on band 2), then bump `refgen/<name>` and publish `repo.create` (if created) and one
+    `push` event with the successful commands.
 
-**Ref rules** (enforced in step 3):
+**Ref rules** (step 4; failures are per ref and reported as `ng <ref> <reason>`):
 
-- Only `refs/heads/*` and `refs/tags/*` can be written. `refs/superfund/*` is reserved.
+- Only `refs/heads/*` and `refs/tags/*` can be written, with valid names.
+  `refs/superfund/*` is reserved.
 - Non-admins can't delete the branch HEAD points to.
 - Force pushes are **allowed**, since this is a dumping ground, and **logged** as `force`.
+
+**Known gap:** objects are not checked for full connectivity after unpack. Only each new
+ref tip is checked to exist, and branch tips are checked to be commits. A keyholder could
+push a pack missing objects and break clones of that repo. This is the same trust level
+as the pushes themselves (§16 R1). A bounded walk could be added later.
 
 ---
 
@@ -696,7 +723,7 @@ functl status                                # uptime, repo count, index queue, 
 |---|---|---|
 | R1 | **In-repo hooks = arbitrary code execution for every keyholder.** | Accepted (decided). Mitigated by the privilege drop, clean env, timeout and throwaway checkout. No sandbox in v1. Windows has no privilege drop at all. |
 | R2 | **Public IPs and fingerprints in the web event log.** IP addresses are personal data in some jurisdictions. | Decided as-is. `log.web_show_remote_addr` exists so this can be turned off without a code change. |
-| R3 | go-git server limits: no protocol v2, weak shallow/partial clone, slower on large packs, receive-pack is not atomic across refs. | Accepted. Glue stays thin so it can move to go-git v6. Integration tests cover clone, fetch, shallow-rejection and push. |
+| R3 | Protocol limits: no protocol v2, no shallow/partial clone, no thin packs, pushes are not atomic across refs, no post-unpack connectivity check. | Accepted. The protocol loops in `internal/gitproto` are small and covered by end-to-end tests with real `git`/`ssh` (clone, incremental fetch, force push, tags, refusals). |
 | R4 | Zoekt has **no tagged releases** (pseudo-versions only), brings a heavy dependency tree (gRPC, protobuf, opentracing), and caps at 64 refs per repo. | Pin a pseudo-version and wrap behind `internal/search` so it can be replaced. The ref cap is handled by §10.3. A probe build (2026-12-06) of zoekt `index`/`query`/`search` + go-git server + wish/log v2 succeeded for windows/linux/freebsd/darwin amd64 (~31 MB binary). |
 | R5 | `functl` editing `config.toml` is text surgery. | Re-parse and validate before an atomic rename, keep a `.bak`, refuse ambiguous edits, detect concurrent external edits. |
 | R6 | Lowercasing repo names. | Chosen for cross-platform safety. Revisit if mixed case is wanted. |
