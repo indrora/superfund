@@ -9,7 +9,8 @@
     <td class="name"><a href="/repo/{{.Name}}">{{.Name}}</a>
       {{- if .Mirror}} <span class="badge">mirror</span>{{end}}
       {{- if .Locked}} <span class="badge warn">locked</span>{{end}}
-      {{- if .Empty}} <span class="badge">empty</span>{{end}}</td>
+      {{- if .Empty}} <span class="badge">empty</span>{{end}}
+      {{- if .Busy}} <span class="badge warn">busy</span>{{end}}</td>
     <td class="muted desc">{{.Description}}</td>
     <td class="right muted when">{{template "time" .Last}}</td>
   </tr>

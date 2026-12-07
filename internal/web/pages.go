@@ -35,6 +35,7 @@ type indexRow struct {
 	Mirror, Locked    bool
 	Last              time.Time
 	Empty             bool
+	Busy              bool // being moved; see indexRow
 }
 
 type indexPage struct {
@@ -55,16 +56,34 @@ func (s *Server) index(c *gin.Context) {
 		if m.Visibility == repo.Unlisted {
 			continue
 		}
-		row := indexRow{Name: m.Name, Description: m.Description, Mirror: m.Mirror, Locked: m.Locked, Last: m.Created, Empty: true}
-		if r, err := s.opts.Repos.Open(m.Name); err == nil {
-			if rv, err := resolveRev(r, ""); err == nil {
-				row.Last, row.Empty = rv.Commit.Committer.When, false
-			}
-		}
-		rows = append(rows, row)
+		rows = append(rows, s.indexRow(m))
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Last.After(rows[j].Last) })
 	s.render(c, http.StatusOK, "index", indexPage{base: s.base("", "repos"), Repos: rows})
+}
+
+// indexRow reads what the index shows of one repo. It opens the repo with
+// OpenRead, like every other page, and closes it again before the next
+// one: OpenRead refuses a repo that a delete or rename is waiting on, so a
+// busy index page can't keep it from moving, and a repo that is being moved
+// is shown as busy rather than guessed at.
+func (s *Server) indexRow(m repo.Meta) indexRow {
+	row := indexRow{Name: m.Name, Description: m.Description, Mirror: m.Mirror, Locked: m.Locked, Last: m.Created}
+	r, closeRepo, err := s.opts.Repos.OpenRead(m.Name)
+	switch {
+	case errors.Is(err, repo.ErrInUse):
+		row.Busy = true
+		return row
+	case err != nil:
+		return row // gone since List, or unreadable: nothing more to say
+	}
+	defer func() { _ = closeRepo() }()
+	if rv, err := resolveRev(r, ""); err == nil {
+		row.Last = rv.Commit.Committer.When
+	} else {
+		row.Empty = true
+	}
+	return row
 }
 
 // --- per-repo pages ----------------------------------------------------------
