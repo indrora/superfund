@@ -152,6 +152,11 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 	if err != nil {
 		return nil, err
 	}
+	a.archives, err = archive.NewCache(a.Repos.ArchiveCacheDir(), a.Repos.TmpDir(),
+		func() int64 { return int64(a.Config().Cache.ArchiveMax) }, logger.WithPrefix("archive"))
+	if err != nil {
+		return nil, err
+	}
 	a.Functl = functl.New(functl.Backend{
 		Repos:   a.Repos,
 		Keys:    a.Keys,
@@ -166,6 +171,8 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 		Search:  a.Search,
 		Mirrors: a.Mirrors,
 		Hooks:   a.Hooks,
+		// functl flushes archives itself, so it reports only once they are gone.
+		Archives: a.archives,
 	})
 	a.SSH, err = sshd.New(sshd.Options{
 		Git:    a.Git,
@@ -175,11 +182,6 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 		Log:    logger.WithPrefix("ssh"),
 		Functl: a.Functl.Run,
 	})
-	if err != nil {
-		return nil, err
-	}
-	a.archives, err = archive.NewCache(a.Repos.ArchiveCacheDir(), a.Repos.TmpDir(),
-		func() int64 { return int64(a.Config().Cache.ArchiveMax) }, logger.WithPrefix("archive"))
 	if err != nil {
 		return nil, err
 	}

@@ -5,13 +5,17 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"charm.land/log/v2"
+	"github.com/indrora/superfund/internal/archive"
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/githost"
@@ -317,4 +321,88 @@ func TestLogStatusReloadCache(t *testing.T) {
 		t.Fatalf("cache not flushed: %v", err)
 	}
 	fx.ok("cache", "flush")
+}
+
+// A repo whose files are open can't be moved on Windows: functl says so in
+// words, naming the repo and not the server paths behind the OS error.
+func TestRepoInUseMessage(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("open files only block a directory rename on Windows")
+	}
+	fx := newFixture(t)
+	fx.ok("repo", "create", "busy")
+	fx.b.Repos.SetBusyWait(0)
+	f, err := os.Open(filepath.Join(fx.b.Repos.Path("busy"), "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for _, args := range [][]string{{"repo", "delete", "busy"}, {"repo", "rename", "busy", "other"}} {
+		_, errs, code := fx.run(args...)
+		if code != 1 || !strings.Contains(errs, "busy is in use (a clone, fetch or index build is reading it); try again") {
+			t.Fatalf("functl %s: exit %d, stderr %q", strings.Join(args, " "), code, errs)
+		}
+		if strings.Contains(errs, fx.b.Repos.Root()) {
+			t.Errorf("functl %s leaks a server path: %q", strings.Join(args, " "), errs)
+		}
+	}
+}
+
+// inUse rewords ErrInUse however it is wrapped, and leaves other errors be.
+func TestInUse(t *testing.T) {
+	wrapped := fmt.Errorf("repo: delete x: %w", repo.ErrInUse)
+	if got := inUse("x", wrapped).Error(); got != "x is in use (a clone, fetch or index build is reading it); try again" {
+		t.Errorf("inUse(ErrInUse) = %q", got)
+	}
+	other := errors.New("boom")
+	if got := inUse("x", other); got != other {
+		t.Errorf("inUse(other) = %v", got)
+	}
+}
+
+// cache flush removes built archives before it says "flushed": the fixture
+// has no bus listener, so only a synchronous drop empties the directories.
+func TestCacheFlushDropsArchivesNow(t *testing.T) {
+	fx := newFixture(t)
+	fx.ok("repo", "create", "a")
+	dir := t.TempDir()
+	cache, err := archive.NewCache(filepath.Join(dir, "archives"), filepath.Join(dir, "tmp"),
+		func() int64 { return 1 << 20 }, log.New(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.b.Archives = cache
+	fx.f = New(fx.b)
+	put := func(repoName string) string {
+		t.Helper()
+		p := filepath.Join(cache.Dir(), repoName, "abc.zip")
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("zip"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	a, b := put("a"), put("b")
+	if out := fx.ok("cache", "flush", "a"); strings.Contains(out, "later") || strings.Contains(out, "background") {
+		t.Errorf("flush a said %q", out)
+	}
+	if _, err := os.Stat(a); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a's archive survived the flush: %v", err)
+	}
+	if _, err := os.Stat(b); err != nil {
+		t.Fatalf("flushing a removed b's archive: %v", err)
+	}
+	fx.ok("cache", "flush")
+	if _, err := os.Stat(b); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("b's archive survived the full flush: %v", err)
+	}
+
+	// Without a cache handle the message doesn't claim the files are gone.
+	fx.b.Archives = nil
+	fx.f = New(fx.b)
+	if out := fx.ok("cache", "flush"); !strings.Contains(out, "archives are removed in the background") {
+		t.Errorf("flush without a cache said %q", out)
+	}
 }

@@ -2,7 +2,6 @@ package repo
 
 import (
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 )
@@ -82,6 +81,8 @@ func (m *Manager) renameDir(name, src, dst string) error {
 			return err
 		}
 	}
+	// The OS error names server paths (both directories), so it goes to the
+	// log only; callers show ErrInUse to pushers and admins as it is.
 	m.log.Warn("repository still in use; gave up moving it", "repo", name, "waited", m.busyWait, "err", err)
-	return fmt.Errorf("%w (%v)", ErrInUse, err)
+	return ErrInUse
 }

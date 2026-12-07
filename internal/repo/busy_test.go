@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -258,5 +259,29 @@ func TestMoveOtherErrorNoWait(t *testing.T) {
 	}
 	if !m.Exists("x") {
 		t.Fatal("x lost its metadata")
+	}
+}
+
+// ErrInUse reaches pushers and admins, so the error a move gives up with
+// must not carry the OS error, which names server paths.
+func TestMoveInUseErrorHasNoPath(t *testing.T) {
+	for _, mv := range moves {
+		t.Run(mv.name, func(t *testing.T) {
+			m := newManager(t)
+			m.busyWait = 0
+			seedPacked(t, m, "x", mv.withRef)
+			src := m.Path("x")
+			m.rename = func(from, to string) error {
+				return &os.LinkError{Op: "rename", Old: from, New: to, Err: errHeld}
+			}
+			m.busy = func(err error) bool { return errors.Is(err, errHeld) }
+			err := mv.do(m, "x")
+			if !errors.Is(err, ErrInUse) {
+				t.Fatalf("%s: err = %v, want ErrInUse", mv.name, err)
+			}
+			if msg := err.Error(); strings.Contains(msg, src) || strings.Contains(msg, m.Root()) {
+				t.Errorf("%s: error %q names a server path", mv.name, msg)
+			}
+		})
 	}
 }

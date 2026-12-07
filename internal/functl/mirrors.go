@@ -59,8 +59,8 @@ func mirrorList(c *call) error {
 		if s.State.NextSync.After(time.Now()) {
 			next = "in " + time.Until(s.State.NextSync).Round(time.Minute).String()
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", s.Config.Name, s.Config.Upstream,
-			cfg.MirrorCadence(&s.Config), fmtTime(s.State.LastSuccess), next, status)
+		row(tw, s.Config.Name, s.Config.Upstream,
+			cfg.MirrorCadence(&s.Config).String(), fmtTime(s.State.LastSuccess), next, status)
 	}
 	return tw.Flush()
 }
@@ -88,7 +88,7 @@ func mirrorSync(c *call) error {
 	if err != nil {
 		return err
 	}
-	c.printf("%s: %s\n", name, ev.Summary())
+	c.printf("%s: %s\n", name, oneLine(ev.Summary()))
 	return nil
 }
 

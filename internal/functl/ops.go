@@ -40,7 +40,7 @@ func trashTable(c *call) error {
 		if retention > 0 {
 			purge = fmtTime(e.DeletedAt.Add(retention))
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", e.ID, e.Name, fmtTime(e.DeletedAt), e.By, purge)
+		row(tw, e.ID, e.Name, fmtTime(e.DeletedAt), e.By, purge)
 	}
 	return tw.Flush()
 }
@@ -61,7 +61,7 @@ func trashRestore(c *call) error {
 	}
 	m, err := c.b.Repos.Restore(pos[0], newName)
 	if err != nil {
-		return err
+		return inUse(pos[0], err)
 	}
 	c.publish(events.TypeRepoRestore, m.Name, events.ChangeData{Before: pos[0], After: m.Name})
 	c.printf("restored %s as %s\n", pos[0], m.Name)
@@ -94,7 +94,7 @@ func trashPurge(c *call) error {
 			}
 		}
 		if err := c.b.Repos.Purge(pos[0]); err != nil {
-			return err
+			return inUse(pos[0], err)
 		}
 		c.publish(events.TypeAdminTrashPurge, name, events.ChangeData{Before: pos[0]})
 		c.printf("purged %s permanently\n", pos[0])
@@ -166,7 +166,7 @@ func logCmd(c *call) error {
 		if from == "" {
 			from = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", fmtTime(ev.Time), ev.Type, r, actor(ev.Actor), from, ev.Summary())
+		row(tw, fmtTime(ev.Time), ev.Type, r, actor(ev.Actor), from, ev.Summary())
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -188,12 +188,12 @@ func (c *call) printEventLong(ev events.Event) {
 	if ev.Actor.RemoteAddr != "" {
 		c.printf(" from %s", ev.Actor.RemoteAddr)
 	}
-	c.printf("  [%s]\n    %s\n", ev.ID, ev.Summary())
+	c.printf("  [%s]\n    %s\n", ev.ID, oneLine(ev.Summary()))
 	var d events.HookRunData
 	switch {
 	case ev.Type == events.TypeHookRun && ev.Decode(&d) == nil:
 		if d.Error != "" {
-			c.printf("    error: %s\n", d.Error)
+			c.printf("    error: %s\n", oneLine(d.Error))
 		}
 		out := strings.TrimRight(d.Output, "\r\n")
 		if out == "" {
@@ -280,23 +280,23 @@ func status(c *call) error {
 	}
 
 	tw := c.table()
-	row := func(k, v string) { fmt.Fprintf(tw, "%s\t%s\n", k, v) }
-	row("server", cfg.Server.Name)
-	row("uptime", time.Since(c.b.Started).Round(time.Second).String()+" (since "+fmtTime(c.b.Started)+")")
-	row("go", runtime.Version()+" "+runtime.GOOS+"/"+runtime.GOARCH)
-	row("config", cfg.Path)
-	row("data root", cfg.Repos.Root)
-	row("repositories", fmt.Sprintf("%d public, %d unlisted, %d mirrors (%d locked)", public, unlisted, mirrors, locked))
-	row("trash", fmt.Sprintf("%d (kept %s)", len(trash), cfg.Repos.TrashRetention))
-	row("keys", fmt.Sprintf("%d push, %d admin (keyfile %s)", c.b.Keys.Set().Len(), c.b.Admins().Len(), c.b.Keys.Path()))
-	row("mirrors", mirrorStatus(c.b))
-	row("search index", searchStatus(c.b))
+	field := func(k, v string) { row(tw, k, v) }
+	field("server", cfg.Server.Name)
+	field("uptime", time.Since(c.b.Started).Round(time.Second).String()+" (since "+fmtTime(c.b.Started)+")")
+	field("go", runtime.Version()+" "+runtime.GOOS+"/"+runtime.GOARCH)
+	field("config", cfg.Path)
+	field("data root", cfg.Repos.Root)
+	field("repositories", fmt.Sprintf("%d public, %d unlisted, %d mirrors (%d locked)", public, unlisted, mirrors, locked))
+	field("trash", fmt.Sprintf("%d (kept %s)", len(trash), cfg.Repos.TrashRetention))
+	field("keys", fmt.Sprintf("%d push, %d admin (keyfile %s)", c.b.Keys.Set().Len(), c.b.Admins().Len(), c.b.Keys.Path()))
+	field("mirrors", mirrorStatus(c.b))
+	field("search index", searchStatus(c.b))
 	hooks := fmt.Sprintf("run_hooks=%v timeout=%s workers=%d", cfg.Server.Hooks.RunHooks, cfg.Server.Hooks.Timeout, cfg.Server.Hooks.Workers)
 	if c.b.Hooks != nil {
 		hooks += fmt.Sprintf(" queued=%d", c.b.Hooks.QueueDepth())
 	}
-	row("hooks", hooks)
-	row("event retention", retention)
+	field("hooks", hooks)
+	field("event retention", retention)
 	return tw.Flush()
 }
 
@@ -328,14 +328,32 @@ func cacheFlush(c *call) error {
 		if err := c.b.Store.DropPrefix(store.PrefixRepoCache(m.Name)...); err != nil {
 			return err
 		}
+		archives := c.flushArchives(func(a ArchiveCache) error { return a.DropRepo(m.Name) })
 		c.publish(events.TypeAdminCacheFlush, m.Name, nil)
-		c.printf("flushed the cache for %s\n", m.Name)
+		c.printf("flushed the cache for %s%s\n", m.Name, archives)
 		return nil
 	}
 	if err := c.b.Store.DropPrefix(store.PrefixCache); err != nil {
 		return err
 	}
+	archives := c.flushArchives(ArchiveCache.Flush)
 	c.publish(events.TypeAdminCacheFlush, "", events.ChangeData{Note: "all repositories"})
-	c.printf("flushed the cache for all repositories\n")
+	c.printf("flushed the cache for all repositories%s\n", archives)
 	return nil
+}
+
+// flushArchives drops built archives now, so "flushed" is true when it is
+// printed, and returns a note for the message when some are left. The
+// flush event published afterwards drops them again; that is harmless.
+func (c *call) flushArchives(drop func(ArchiveCache) error) string {
+	if c.b.Archives == nil {
+		return "; archives are removed in the background"
+	}
+	if err := drop(c.b.Archives); err != nil {
+		// On Windows a file being downloaded can't be removed; eviction
+		// reclaims it later. The error names server paths: log it only.
+		c.b.Log.Warn("cache flush: could not remove every archive", "err", err)
+		return "; some archives are in use and are removed later"
+	}
+	return ""
 }

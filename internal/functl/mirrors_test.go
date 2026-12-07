@@ -225,6 +225,38 @@ func TestOutputIsTerminalSafe(t *testing.T) {
 	check("mirror sync error", errs)
 }
 
+// Line breaks and tabs in outside text can't forge table rows or shift
+// columns; multi-line hook output still prints as lines.
+func TestOutputCellsStayOneLine(t *testing.T) {
+	fx, fm, _ := newMirrorFixture(t)
+	fm.lastError = "boom\nfake-repo\tok\r\nmore"
+	out := fx.ok("mirror", "list")
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) != 2 || !strings.Contains(out, "failing: boom⏎fake-repo ok⏎more") {
+		t.Fatalf("mirror list has a forged row or lost the error:\n%s", out)
+	}
+
+	ev, err := events.New(events.TypeHookRun, "upstream", events.SystemActor, events.HookRunData{
+		Ref: "refs/heads/main", SHA: "0123456789abcdef", Exit: 1, Duration: "5ms",
+		Error: "died\nfake\trow", Output: "line one\nline two\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.b.Bus.Publish(ev); err != nil {
+		t.Fatal(err)
+	}
+	out = fx.ok("log", "upstream", "-v", "--type", "hook.")
+	if !strings.Contains(out, "    error: died⏎fake row\n") || !strings.Contains(out, "    | line one\n    | line two\n") {
+		t.Fatalf("log -v:\n%s", out)
+	}
+}
+
+func TestOneLine(t *testing.T) {
+	if got, want := oneLine("a\r\nb\nc\rd\te"), "a⏎b⏎c⏎d e"; got != want {
+		t.Errorf("oneLine = %q, want %q", got, want)
+	}
+}
+
 func TestTerminalSafe(t *testing.T) {
 	for in, want := range map[string]string{
 		"plain\ttab\nnewline": "plain\ttab\nnewline",
