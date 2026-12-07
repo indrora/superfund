@@ -268,7 +268,7 @@ func newFixture(t *testing.T) *fixture {
 	cfg.Server.Hooks.User, cfg.Server.Hooks.Group = "", "" // run as ourselves
 	cfg.Server.Hooks.Timeout = config.Duration(20 * time.Second)
 	cfg.Server.Hooks.MaxOutput = 4096
-	f := &fixture{t: t, repos: repos, bus: bus, evs: bus.Subscribe("test", 64), cfg: cfg}
+	f := &fixture{t: t, repos: repos, bus: bus, evs: bus.Subscribe("test", 64).C, cfg: cfg}
 
 	svc, err := New(Options{Repos: repos, Bus: bus, Config: func() *config.Config { return cfg }, Log: logger})
 	if err != nil {

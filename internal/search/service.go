@@ -83,7 +83,7 @@ func (s *Service) Run(ctx context.Context) {
 		wg.Go(func() { s.worker(ctx) })
 	}
 	if s.opts.Bus != nil {
-		ch := s.opts.Bus.Subscribe("search", 256)
+		ch := s.opts.Bus.Subscribe("search", 256).C
 		wg.Go(func() { s.listen(ctx, ch) })
 	}
 	s.catchUp()

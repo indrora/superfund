@@ -120,7 +120,7 @@ func (s *Service) credential(h config.HooksConfig) (*Credential, error) {
 // Run subscribes to the bus and runs hooks until ctx ends. The worker count
 // is read once, at start.
 func (s *Service) Run(ctx context.Context) {
-	ch := s.opts.Bus.Subscribe("hooks", 256)
+	ch := s.opts.Bus.Subscribe("hooks", 256).C
 	workers := max(s.opts.Config().Server.Hooks.Workers, 1)
 
 	var wg sync.WaitGroup
