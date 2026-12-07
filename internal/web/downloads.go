@@ -37,17 +37,12 @@ func (p repoPage) SnapshotURL(ext string) string {
 	if label == "" {
 		label = p.Rev.Commit.Hash.String()[:10]
 	}
-	u := "/repo/" + p.Repo.Name + "/snapshot/" + url.PathEscape(p.Repo.Name+"-"+label+"."+ext)
-	if p.Rev.Query != "" {
-		u += "?h=" + url.QueryEscape(p.Rev.Query)
-	}
-	return u
+	return repoURL(p.Repo.Name, "snapshot", p.Repo.Name+"-"+label+"."+ext, p.ref())
 }
 
 // TagSnapshotURL links to a snapshot of a tag (refs page).
 func (p repoPage) TagSnapshotURL(tag, ext string) string {
-	return "/repo/" + p.Repo.Name + "/snapshot/" + url.PathEscape(p.Repo.Name+"-"+fileLabel(tag)+"."+ext) +
-		"?h=" + url.QueryEscape("refs/tags/"+tag)
+	return repoURL(p.Repo.Name, "snapshot", p.Repo.Name+"-"+fileLabel(tag)+"."+ext, "refs/tags/"+tag)
 }
 
 // BundleURL links to a bundle of all branches and tags.

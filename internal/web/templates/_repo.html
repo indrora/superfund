@@ -13,7 +13,7 @@
     {{- if .LastError}} · <span class="del" title="{{.LastError}}">last sync failed</span>{{end}}</p>{{end}}
 </div>
 <nav class="tabs">
-  <a href="/repo/{{.Repo.Name}}{{.Q}}"{{if eq .Tab "code"}} aria-current="page"{{end}}>Code</a>
+  <a href="{{.URL "" ""}}"{{if eq .Tab "code"}} aria-current="page"{{end}}>Code</a>
   <a href="{{.URL "commits" ""}}"{{if eq .Tab "commits"}} aria-current="page"{{end}}>Commits</a>
   <a href="/repo/{{.Repo.Name}}/refs"{{if eq .Tab "refs"}} aria-current="page"{{end}}>Branches &amp; tags</a>
   <a href="/repo/{{.Repo.Name}}/log"{{if eq .Tab "log"}} aria-current="page"{{end}}>Log</a>
