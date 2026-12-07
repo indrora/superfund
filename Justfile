@@ -11,9 +11,14 @@ set windows-shell := ["sh", "-cu"]
 exe := if os_family() == "windows" { ".exe" } else { "" }
 bin := "bin/superfund" + exe
 dev := "dev"
-http_port := env_var_or_default("SUPERFUND_HTTP_PORT", "8080")
-ssh_port := env_var_or_default("SUPERFUND_SSH_PORT", "2323")
+# Ports: SUPERFUND_HTTP_PORT / SUPERFUND_SSH_PORT pick them when dev-init
+# writes dev/config.toml; after that the config file is the source of truth.
+cfg_http_port := `awk '/^\[/{s=$0} s=="[server.http]" && $1=="port"{print $3}' dev/config.toml 2>/dev/null || true`
+cfg_ssh_port := `awk '/^\[/{s=$0} s=="[server.ssh]" && $1=="port"{print $3}' dev/config.toml 2>/dev/null || true`
+http_port := if cfg_http_port != "" { cfg_http_port } else { env_var_or_default("SUPERFUND_HTTP_PORT", "8080") }
+ssh_port := if cfg_ssh_port != "" { cfg_ssh_port } else { env_var_or_default("SUPERFUND_SSH_PORT", "2323") }
 log_level := env_var_or_default("SUPERFUND_LOG_LEVEL", "info")
+air_version := "v1.67.5"
 ssh_opts := "-i " + dev + "/admin_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=" + dev + "/known_hosts -o LogLevel=ERROR"
 
 # List recipes.
@@ -109,11 +114,19 @@ dev-init:
     EOF
         echo "created {{dev}}/config.toml"
     fi
-    ./{{bin}} -config {{dev}}/config.toml -check
+    if [ -x {{bin}} ]; then ./{{bin}} -config {{dev}}/config.toml -check; fi
 
 # Build and run the dev server in the foreground (Ctrl-C to stop).
 run: build dev-init
     ./{{bin}} -config {{dev}}/config.toml -log-level {{log_level}}
+
+# Run the dev server and rebuild/restart it whenever Go code, templates or
+# static files change (air; uses `air` from PATH or runs a pinned version).
+watch: dev-init
+    #!/usr/bin/env sh
+    set -eu
+    if command -v air >/dev/null 2>&1; then air=air; else air="go run github.com/air-verse/air@{{air_version}}"; fi
+    exec $air -c .air.toml         --build.cmd "go build -o bin/air/superfund{{exe}} ./cmd/superfund"         --build.bin "bin/air/superfund{{exe}}"         --build.args_bin "-config,{{dev}}/config.toml,-log-level,{{log_level}}"
 
 # Build and start the dev server in the background.
 start: build dev-init
