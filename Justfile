@@ -1,0 +1,201 @@
+# Superfund task runner. `just` lists the recipes.
+#
+# The dev recipes run a throwaway instance out of ./dev (gitignored): its own
+# config.toml, a generated admin key and a data root. Nothing touches a real
+# install. Recipes use sh, so on Windows run them from Git Bash (or with
+# Git's sh.exe on PATH, which is how `just` finds a shell there).
+
+set shell := ["sh", "-cu"]
+set windows-shell := ["sh", "-cu"]
+
+exe := if os_family() == "windows" { ".exe" } else { "" }
+bin := "bin/superfund" + exe
+dev := "dev"
+http_port := env_var_or_default("SUPERFUND_HTTP_PORT", "8080")
+ssh_port := env_var_or_default("SUPERFUND_SSH_PORT", "2323")
+log_level := env_var_or_default("SUPERFUND_LOG_LEVEL", "info")
+ssh_opts := "-i " + dev + "/admin_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=" + dev + "/known_hosts -o LogLevel=ERROR"
+
+# List recipes.
+default:
+    @just --list --unsorted
+
+# --- build and check ---------------------------------------------------------
+
+# Build the server binary into bin/.
+build:
+    go build -trimpath -o {{bin}} ./cmd/superfund
+
+# Run all tests (end-to-end tests are skipped if git/ssh are missing).
+test *args:
+    go test {{args}} ./...
+
+# Run only the fast unit tests.
+test-short:
+    go test -short ./...
+
+# go vet.
+vet:
+    go vet ./...
+
+# Format all Go code in place.
+fmt:
+    gofmt -w cmd internal
+
+# Fail if anything isn't gofmt'd.
+fmt-check:
+    @out="$(gofmt -l cmd internal)"; if [ -n "$out" ]; then echo "not gofmt'd:"; echo "$out"; exit 1; fi
+
+# Everything CI would run: format check, vet, tests.
+check: fmt-check vet test
+
+# go mod tidy.
+tidy:
+    go mod tidy
+
+# Cross-compile release binaries into dist/.
+dist:
+    #!/usr/bin/env sh
+    set -eu
+    mkdir -p dist
+    for target in linux/amd64 linux/arm64 darwin/arm64 freebsd/amd64 windows/amd64; do
+        os="${target%/*}"; arch="${target#*/}"; ext=""
+        [ "$os" = windows ] && ext=".exe"
+        echo "building $os/$arch"
+        CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" \
+            -o "dist/superfund-$os-$arch$ext" ./cmd/superfund
+    done
+
+# Remove build output.
+clean:
+    rm -rf bin dist
+
+# --- dev instance ------------------------------------------------------------
+
+# Create ./dev with a config, an admin key and an empty keyfile (idempotent).
+dev-init:
+    #!/usr/bin/env sh
+    set -eu
+    mkdir -p {{dev}}
+    if [ ! -f {{dev}}/admin_key ]; then
+        ssh-keygen -q -t ed25519 -N "" -C superfund-dev-admin -f {{dev}}/admin_key
+    fi
+    touch {{dev}}/my_keys
+    if [ ! -f {{dev}}/config.toml ]; then
+        cat > {{dev}}/config.toml <<EOF
+    [server]
+    name = "Superfund (dev)"
+    admin_keys = ["$(cat {{dev}}/admin_key.pub)"]
+
+    [server.ssh]
+    host = "127.0.0.1"
+    port = {{ssh_port}}
+    user = "git"
+    host_key = "host_ed25519"
+
+    [server.http]
+    host = "127.0.0.1"
+    port = {{http_port}}
+
+    [server.hooks]
+    run_hooks = true
+
+    [repos]
+    keyfile = "my_keys"
+    root = "my_repos"
+
+    [search]
+    debounce = "2s"
+    EOF
+        echo "created {{dev}}/config.toml"
+    fi
+    ./{{bin}} -config {{dev}}/config.toml -check
+
+# Build and run the dev server in the foreground (Ctrl-C to stop).
+run: build dev-init
+    ./{{bin}} -config {{dev}}/config.toml -log-level {{log_level}}
+
+# Build and start the dev server in the background.
+start: build dev-init
+    #!/usr/bin/env sh
+    set -eu
+    if [ -f {{dev}}/superfund.pid ] && kill -0 "$(cat {{dev}}/superfund.pid)" 2>/dev/null; then
+        echo "already running (pid $(cat {{dev}}/superfund.pid))"; exit 0
+    fi
+    nohup ./{{bin}} -config {{dev}}/config.toml -log-level {{log_level}} > {{dev}}/server.log 2>&1 &
+    echo $! > {{dev}}/superfund.pid
+    for _ in $(seq 1 40); do
+        if curl -fs -o /dev/null http://127.0.0.1:{{http_port}}/; then
+            echo "superfund is up: http://127.0.0.1:{{http_port}}/  ssh://git@127.0.0.1:{{ssh_port}}"
+            exit 0
+        fi
+        if ! kill -0 "$(cat {{dev}}/superfund.pid)" 2>/dev/null; then
+            echo "superfund exited; last log lines:"; tail -n 20 {{dev}}/server.log; exit 1
+        fi
+        sleep 0.25
+    done
+    echo "superfund didn't answer on :{{http_port}} yet; see {{dev}}/server.log"
+
+# Stop the background dev server.
+stop:
+    #!/usr/bin/env sh
+    set -u
+    pidfile={{dev}}/superfund.pid
+    if [ ! -f "$pidfile" ]; then echo "not running"; exit 0; fi
+    pid="$(cat "$pidfile")"
+    if kill -0 "$pid" 2>/dev/null; then
+        # SIGTERM shuts down gracefully on Unix. On Windows this terminates the
+        # process; Badger recovers on the next start.
+        kill "$pid"
+        for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+        echo "stopped (pid $pid)"
+    else
+        echo "not running (stale pid file)"
+    fi
+    rm -f "$pidfile"
+
+# Restart the background dev server.
+restart: stop start
+
+# Is the dev server running?
+status:
+    #!/usr/bin/env sh
+    if [ -f {{dev}}/superfund.pid ] && kill -0 "$(cat {{dev}}/superfund.pid)" 2>/dev/null; then
+        echo "running (pid $(cat {{dev}}/superfund.pid)) http://127.0.0.1:{{http_port}}/"
+    else
+        echo "not running"
+    fi
+
+# Follow the dev server's log.
+logs:
+    tail -n 50 -f {{dev}}/server.log
+
+# Run a command over SSH as the dev admin, e.g. `just ssh functl status`.
+ssh *args:
+    ssh {{ssh_opts}} -p {{ssh_port}} git@127.0.0.1 {{args}}
+
+# Run functl as the dev admin, e.g. `just functl repo list`.
+functl *args:
+    ssh {{ssh_opts}} -p {{ssh_port}} git@127.0.0.1 functl {{args}}
+
+# Push every local branch and tag of this checkout to the dev server as repo NAME.
+push-self name="superfund":
+    GIT_SSH_COMMAND="ssh {{ssh_opts}}" git push ssh://git@127.0.0.1:{{ssh_port}}/repo/{{name}}.git '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+
+# Push the current branch as NAME's main, so the summary page has something on it.
+push-main name="superfund":
+    GIT_SSH_COMMAND="ssh {{ssh_opts}}" git push ssh://git@127.0.0.1:{{ssh_port}}/repo/{{name}}.git HEAD:refs/heads/main
+
+# Open the dev web UI in a browser.
+open:
+    #!/usr/bin/env sh
+    url=http://127.0.0.1:{{http_port}}/
+    case "$(uname -s)" in
+        Darwin) open "$url" ;;
+        MINGW*|MSYS*|CYGWIN*) start "$url" ;;
+        *) xdg-open "$url" ;;
+    esac
+
+# Stop the dev server and delete ./dev entirely (keys, config, repos).
+nuke: stop
+    rm -rf {{dev}}

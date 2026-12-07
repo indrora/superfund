@@ -8,3 +8,7 @@
 /my_keys
 /my_keys.bak
 /my_repos/
+
+# Justfile dev instance and build output
+/bin/
+/dev/
