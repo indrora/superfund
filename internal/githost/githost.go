@@ -179,7 +179,6 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 			return err
 		}
 		st = gr.Storer
-		head = gitutil.HeadTarget(st)
 	}
 
 	// 5. Objects, through a quarantine: kept only if complete and sound.

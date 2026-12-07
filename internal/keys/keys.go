@@ -12,7 +12,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
@@ -184,12 +183,4 @@ func (s *Set) Keys() []Key {
 		out = append(out, s.byFP[fp])
 	}
 	return out
-}
-
-// Fingerprints returns the fingerprints in first-seen order.
-func (s *Set) Fingerprints() []string {
-	if s == nil {
-		return nil
-	}
-	return slices.Clone(s.order)
 }
