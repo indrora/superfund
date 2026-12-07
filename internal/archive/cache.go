@@ -89,26 +89,44 @@ func (c *Cache) Flush() error {
 	return errors.Join(errs...)
 }
 
-// cacheFlushEvent is what `functl cache flush [repo]` publishes; Repo is
-// empty for "all repositories".
-const cacheFlushEvent = events.TypeAdminPrefix + "cache.flush"
-
 // Listen drops a repo's archives when it is deleted (by functl or by a push
-// removing its last branch) or renamed, and on `functl cache flush`, until ch
-// closes or ctx ends. Keys are content-addressed (commit or ref-state hash),
-// so a stale file is never wrong for a new repo of the same name; without
-// this, though, it is only reclaimed by eviction, and flush did nothing.
-func (c *Cache) Listen(ctx context.Context, ch <-chan events.Event) {
+// removing its last branch) or renamed, and on `functl cache flush`, until
+// the subscription closes or ctx ends. Keys are content-addressed (commit or
+// ref-state hash), so a stale file is never wrong for a new repo of the same
+// name; without this, though, it is only reclaimed by eviction, and flush
+// did nothing.
+func (c *Cache) Listen(ctx context.Context, sub *events.Subscription) {
+	if sub == nil {
+		return
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case ev, ok := <-ch:
+		case <-sub.Missed:
+			c.handleMissed(sub.TakeMissed())
+		case ev, ok := <-sub.C:
 			if !ok {
 				return
 			}
 			c.handle(ev)
 		}
+	}
+}
+
+// handleMissed makes up for events the bus dropped while Listen was behind.
+// Missed events carry no payload, so a rename's old name is unknown: then,
+// as for a missed flush, everything goes. It is only a cache.
+func (c *Cache) handleMissed(missed []events.Event) {
+	for _, ev := range missed {
+		switch ev.Type {
+		case events.TypeRepoRename, events.TypeAdminCacheFlush:
+			c.handle(events.Event{Type: events.TypeAdminCacheFlush})
+			return
+		}
+	}
+	for _, ev := range missed {
+		c.handle(ev) // deletes: Repo is all they need
 	}
 }
 
@@ -122,7 +140,7 @@ func (c *Cache) handle(ev events.Event) {
 		if err = ev.Decode(&d); err == nil {
 			err = c.DropRepo(d.Before)
 		}
-	case cacheFlushEvent:
+	case events.TypeAdminCacheFlush:
 		if ev.Repo == "" {
 			err = c.Flush()
 		} else {

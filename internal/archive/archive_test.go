@@ -366,8 +366,8 @@ func TestCacheListenDrops(t *testing.T) {
 	}{
 		{"delete", events.TypeRepoDelete, "a", events.ChangeData{Note: "trash x"}, []string{"a"}, []string{"b"}},
 		{"rename", events.TypeRepoRename, "c", events.ChangeData{Before: "a", After: "c"}, []string{"a"}, []string{"b"}},
-		{"flush one", "admin.cache.flush", "a", nil, []string{"a"}, []string{"b"}},
-		{"flush all", "admin.cache.flush", "", events.ChangeData{Note: "all repositories"}, []string{"a", "b"}, nil},
+		{"flush one", events.TypeAdminCacheFlush, "a", nil, []string{"a"}, []string{"b"}},
+		{"flush all", events.TypeAdminCacheFlush, "", events.ChangeData{Note: "all repositories"}, []string{"a", "b"}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -405,6 +405,63 @@ func TestCacheListenDrops(t *testing.T) {
 			}
 			if _, err := os.Stat(c.Dir()); err != nil {
 				t.Errorf("cache root removed: %v", err)
+			}
+		})
+	}
+}
+
+// Events the bus dropped while Listen was behind are made up: missed deletes
+// drop those repos, and a missed rename (whose old name is lost with the
+// payload) drops everything.
+func TestCacheListenMissed(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		evs   []events.Event
+		gone  []string
+		stays []string
+	}{
+		{"deletes", []events.Event{{Type: events.TypeRepoDelete, Repo: "x"}, {Type: events.TypeRepoDelete, Repo: "a"}}, []string{"a"}, []string{"b"}},
+		{"rename", []events.Event{{Type: events.TypeRepoDelete, Repo: "x"}, {Type: events.TypeRepoRename, Repo: "c"}}, []string{"a", "b"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCache(t, 1<<20)
+			for _, repo := range []string{"a", "b"} {
+				if err := os.MkdirAll(filepath.Join(c.Dir(), repo), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(c.Dir(), repo, "x.zip"), []byte("zip"), 0o640); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bus := events.NewBus(nil, log.New(io.Discard))
+			sub := bus.Subscribe("archive", 1) // nobody reads yet: the 2nd event is dropped
+			for _, ev := range tc.evs {
+				if _, err := bus.Publish(ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan struct{})
+			go func() { c.Listen(context.Background(), sub); close(done) }()
+			// Listen handles the buffered event and the missed signal; give it
+			// until the expected directories are gone.
+			deadline := time.Now().Add(5 * time.Second)
+			for _, repo := range tc.gone {
+				for {
+					if _, err := os.Stat(filepath.Join(c.Dir(), repo)); errors.Is(err, os.ErrNotExist) {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("%s's archives survived a missed event", repo)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			bus.Close()
+			<-done
+			for _, repo := range tc.stays {
+				if _, err := os.Stat(filepath.Join(c.Dir(), repo, "x.zip")); err != nil {
+					t.Errorf("%s's archives were dropped: %v", repo, err)
+				}
 			}
 		})
 	}
