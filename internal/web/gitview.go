@@ -107,7 +107,7 @@ func resolveRev(r *git.Repository, h string) (*rev, error) {
 		if err != nil {
 			return nil, errNoRef
 		}
-		return &rev{Name: c.Hash.String()[:10], Query: c.Hash.String(), Commit: c}, nil
+		return &rev{Name: shortHash(c.Hash.String()), Query: c.Hash.String(), Commit: c}, nil
 	}
 	return nil, errNoRef
 }

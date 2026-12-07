@@ -41,13 +41,8 @@ func parseTemplates() (map[string]*template.Template, error) {
 
 var funcs = template.FuncMap{
 	"asset": assetURL,
-	"short": func(h string) string {
-		if len(h) > 10 {
-			return h[:10]
-		}
-		return h
-	},
-	"iso": func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
+	"short": shortHash,
+	"iso":   func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
 	"date": func(t time.Time) string {
 		if t.IsZero() {
 			return ""
@@ -91,6 +86,11 @@ var funcs = template.FuncMap{
 		}
 		return fmt.Sprint(n)
 	},
+}
+
+// shortHash abbreviates a commit hash for display, everywhere the same.
+func shortHash(h string) string {
+	return h[:min(len(h), 10)]
 }
 
 // escapePath escapes each segment of a repo path for use in a URL path.
