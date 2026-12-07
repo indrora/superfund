@@ -9,7 +9,6 @@ package config
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -40,41 +39,30 @@ func EditFile(path string, edit func([]byte) ([]byte, error), check func(old, ne
 	editMu.Lock()
 	defer editMu.Unlock()
 
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	before := sha256.Sum256(data)
-	oldCfg, err := Parse(data, path)
-	if err != nil {
-		return fmt.Errorf("the current config doesn't load, so it won't be edited: %w", err)
-	}
-	newData, err := edit(data)
-	if err != nil {
-		return err
-	}
-	newCfg, err := Parse(newData, path)
-	if err != nil {
-		return fmt.Errorf("%w (the edit would make it invalid: %v)", ErrEditByHand, err)
-	}
-	if check != nil {
-		if err := check(oldCfg, newCfg); err != nil {
-			return fmt.Errorf("%w (%v)", ErrEditByHand, err)
+	return fsutil.EditFile(path, 0o600, func(data []byte) ([]byte, error) {
+		if data == nil {
+			// A missing config is never created by an edit.
+			return nil, fmt.Errorf("%s: %w", path, os.ErrNotExist)
 		}
-	}
-	// Someone may have edited the file while we worked.
-	now, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if sha256.Sum256(now) != before {
-		return errors.New("config.toml changed on disk while editing; try again")
-	}
-	return fsutil.WriteFileAtomic(path, newData, info.Mode().Perm(), true)
+		oldCfg, err := Parse(data, path)
+		if err != nil {
+			return nil, fmt.Errorf("the current config doesn't load, so it won't be edited: %w", err)
+		}
+		newData, err := edit(data)
+		if err != nil {
+			return nil, err
+		}
+		newCfg, err := Parse(newData, path)
+		if err != nil {
+			return nil, fmt.Errorf("%w (the edit would make it invalid: %v)", ErrEditByHand, err)
+		}
+		if check != nil {
+			if err := check(oldCfg, newCfg); err != nil {
+				return nil, fmt.Errorf("%w (%v)", ErrEditByHand, err)
+			}
+		}
+		return newData, nil
+	})
 }
 
 // mirrorBlock is the line span [start, end) of one [[repos.mirror]] table,
