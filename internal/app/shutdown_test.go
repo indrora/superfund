@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,5 +73,23 @@ func TestStopHTTPWaitsForHandlers(t *testing.T) {
 	_ = a.stopHTTP(srv).stop(ctx)
 	if !finished.Load() {
 		t.Error("stopHTTP returned while a handler was still running")
+	}
+}
+
+// A request whose handler starts once stopHTTP has waited for the others
+// (an accepted connection racing the close) is refused with a 503 rather
+// than run while the store is being closed.
+func TestLateRequestRefused(t *testing.T) {
+	a := &App{Log: log.New(io.Discard)}
+	var ran atomic.Bool
+	h := a.trackHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { ran.Store(true) }))
+	srv := &http.Server{Handler: h}
+	if err := a.stopHTTP(srv).stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if ran.Load() || rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("late request: ran %v, status %d", ran.Load(), rec.Code)
 	}
 }
