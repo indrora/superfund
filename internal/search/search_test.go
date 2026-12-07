@@ -428,3 +428,73 @@ func TestDeleteDuringBuild(t *testing.T) {
 		t.Errorf("shards survived: %v %v", names, err)
 	}
 }
+
+// TestBuildGivesWayToDelete: a delete of a repo whose index is being built
+// doesn't wait out the build (which on Windows holds the repo's pack files
+// open for up to indexTimeout): the build is abandoned and the delete goes
+// through. Elsewhere open files never block a delete, so there is nothing
+// to give way to.
+func TestBuildGivesWayToDelete(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows refuses to move a directory with open files")
+	}
+	f := newFixture(t)
+	f.commit("r", "main", map[string]string{"a.txt": "needle\n"}, t0)
+	f.repos.SetBusyWait(5 * time.Second)
+	orig := buildIndex
+	t.Cleanup(func() { buildIndex = orig })
+	started := make(chan struct{})
+	buildIndex = func(ctx context.Context, dir, name string, r *git.Repository, refs []selectedRef) (int, error) {
+		close(started)
+		// A long build: it reads the repo (so a pack is open) and then
+		// keeps going until told to stop.
+		if _, err := refs[0].Commit.Tree(); err != nil {
+			return 0, err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(20 * time.Second):
+			return 0, errors.New("build was never told to stop")
+		}
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- f.svc.IndexRepo(context.Background(), "r", false) }()
+	<-started
+
+	if _, err := f.repos.Delete("r", "test"); err != nil {
+		t.Fatalf("delete during a build: %v", err)
+	}
+	if err := <-errc; !errors.Is(err, repo.ErrInUse) {
+		t.Errorf("build error = %v, want ErrInUse", err)
+	}
+	if names, err := indexedRepos(f.svc.opts.Dir); err != nil || names["r"] {
+		t.Errorf("deleted repo still indexed: %v %v", names, err)
+	}
+}
+
+// TestBuildAbandonedWhileDraining is TestBuildGivesWayToDelete for every
+// OS: a build of a repo whose readers are being drained stops with ErrInUse.
+func TestBuildAbandonedWhileDraining(t *testing.T) {
+	f := newFixture(t)
+	f.commit("r", "main", map[string]string{"a.txt": "needle\n"}, t0)
+	orig := buildIndex
+	t.Cleanup(func() { buildIndex = orig })
+	var done func()
+	buildIndex = func(ctx context.Context, dir, name string, r *git.Repository, refs []selectedRef) (int, error) {
+		done = f.repos.HoldReaders(name) // a move starts waiting for this build
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(20 * time.Second):
+			return 0, errors.New("build was never told to stop")
+		}
+	}
+	err := f.svc.IndexRepo(context.Background(), "r", false)
+	if done != nil {
+		done()
+	}
+	if !errors.Is(err, repo.ErrInUse) {
+		t.Errorf("build error = %v, want ErrInUse", err)
+	}
+}

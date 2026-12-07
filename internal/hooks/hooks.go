@@ -320,7 +320,13 @@ func (s *Service) run(ctx context.Context, j job) {
 		s.log.Warn("hook: can't read pushed tree", "repo", j.repo, "ref", j.cmd.Ref, "err", err)
 		return
 	}
-	defer closeRepo()
+	// The snapshot keeps the repo's pack files open (OpenRead). The hook only
+	// needs it until its tree is checked out, and on Windows open files
+	// would block a delete or rename for as long as the hook runs (up to
+	// hooks.timeout), so execute releases it early; the defer covers the
+	// paths that return before that. Once guards the second call.
+	release := sync.OnceFunc(func() { _ = closeRepo() })
+	defer release()
 	if tree == nil {
 		return // a tag pointing at a blob, or similar
 	}
@@ -345,7 +351,7 @@ func (s *Service) run(ctx context.Context, j job) {
 	res := events.HookRunData{Ref: j.cmd.Ref, SHA: j.cmd.New, Script: sc.Path,
 		Pusher: j.pusher.Name, PushID: j.pushID, Exit: -1}
 	start := time.Now()
-	s.execute(ctx, j, tree, sc, cred, st, &res)
+	s.execute(ctx, j, tree, release, sc, cred, st, &res)
 	res.Duration = time.Since(start).Round(time.Millisecond).String()
 	if ctx.Err() != nil && res.Error == "" && !res.TimedOut {
 		res.Error = shuttingDown
@@ -355,8 +361,10 @@ func (s *Service) run(ctx context.Context, j job) {
 		"timed_out", res.TimedOut, "took", res.Duration, "err", res.Error)
 }
 
-// execute checks out the tree and runs the script, filling in res.
-func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *script, cred *Credential, st settings, res *events.HookRunData) {
+// execute checks out the tree and runs the script, filling in res. It calls
+// release, which closes the repository tree was read from, as soon as the
+// checkout is done: nothing after that reads the repository.
+func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, release func(), sc *script, cred *Credential, st settings, res *events.HookRunData) {
 	dir := filepath.Join(s.opts.Repos.TmpDir(), "hook-"+strings.ToLower(ulid.Make().String()))
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		res.Error = "checkout: " + err.Error()
@@ -365,6 +373,9 @@ func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *scr
 	defer removeAll(dir, s.log)
 
 	err := checkout(ctx, tree, dir)
+	if release != nil {
+		release()
+	}
 	if err == nil {
 		err = handOver(dir, cred)
 	}

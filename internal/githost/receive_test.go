@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -13,11 +14,13 @@ import (
 	"time"
 
 	"charm.land/log/v2"
+	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/format/pktline"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage/memory"
 
 	"github.com/indrora/superfund/internal/events"
@@ -320,6 +323,74 @@ func TestDeleteLastBranchWhileRead(t *testing.T) {
 	}
 }
 
+// TestPushRacesDelete: a repository deleted, or deleted and made again,
+// while a push uploads must not get the push's objects or refs. Before the
+// fix the push recreated repos/proj.git without metadata, which blocked the
+// name until a restart.
+func TestPushRacesDelete(t *testing.T) {
+	zero := plumbing.ZeroHash
+	for _, tc := range []struct {
+		name     string
+		existing bool // the repo exists before the push (else the push creates it)
+		recreate bool // something else takes the name after the delete
+	}{
+		{"delete", true, false},
+		{"delete and recreate", true, true},
+		{"auto-created then deleted", false, false},
+		{"auto-created then replaced", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPusher(t)
+			base := p.commit("", "a.txt")
+			if tc.existing {
+				p.push([]command{{zero, base[0], "refs/heads/main"}}, base)
+			}
+			next := p.commit("", "b.txt")
+			p.svc.beforeRefs = func() {
+				p.svc.beforeRefs = nil
+				if _, err := p.repos.Delete("proj", "admin"); err != nil {
+					t.Errorf("delete during push: %v", err)
+				}
+				if tc.recreate {
+					if _, err := p.repos.Create("proj", repo.CreateOptions{}); err != nil {
+						t.Errorf("recreate during push: %v", err)
+					}
+				}
+			}
+			out := p.push([]command{{zero, next[0], "refs/heads/dev"}}, next)
+			if !strings.Contains(out, "ng refs/heads/dev repository was deleted or replaced") {
+				t.Errorf("push output: %q", out)
+			}
+			if !tc.recreate {
+				// Nothing may have made the directory again...
+				if _, err := os.Stat(p.repos.Path("proj")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("deleted repo's directory is back: %v", err)
+				}
+				// ...so the name is free.
+				if _, err := p.repos.Create("proj", repo.CreateOptions{}); err != nil {
+					t.Fatalf("create after the raced push: %v", err)
+				}
+			}
+			// The repo now under the name holds nothing the push sent.
+			if p.stored(next[0]) || p.ref("refs/heads/dev") != zero {
+				t.Error("the push's objects or ref landed in the new repo")
+			}
+			// Nor did they go into the trashed copy.
+			trash, err := p.repos.Trash()
+			if err != nil || len(trash) != 1 {
+				t.Fatalf("trash = %+v, %v", trash, err)
+			}
+			tr, err := git.PlainOpen(filepath.Join(p.repos.Root(), "trash", trash[0].ID+".git"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tr.Storer.EncodedObject(plumbing.AnyObject, next[0]); err == nil {
+				t.Error("the push's objects landed in the trashed repo")
+			}
+		})
+	}
+}
+
 // tag makes an annotated tag of target.
 func (p *pusher) tag(name string, target plumbing.Hash, typ plumbing.ObjectType) plumbing.Hash {
 	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(5000, 0)}
@@ -436,5 +507,81 @@ func TestPushAuthorization(t *testing.T) {
 	p.id = user
 	if out := p.push(update, next); !strings.Contains(out, "ok refs/heads/main") {
 		t.Errorf("unlocked: %q", out)
+	}
+}
+
+// brokenRefs is a ref storer whose refs can't be listed.
+type brokenRefs struct{ storer.ReferenceStorer }
+
+func (brokenRefs) IterReferences() (storer.ReferenceIter, error) {
+	return nil, errors.New("disk on fire")
+}
+
+// TestDeleteIfEmptyUnreadableRefs: when the refs can't be re-read after the
+// default branch was deleted, the repository stays (unreadable must never
+// mean empty) and the error comes back, so the pusher hears why rather than
+// getting neither "Deleted" nor the kept message.
+func TestDeleteIfEmptyUnreadableRefs(t *testing.T) {
+	p := newPusher(t)
+	c := p.commit("", "a.txt")
+	p.push([]command{{plumbing.ZeroHash, c[0], "refs/heads/main"}}, c)
+
+	unlock := p.repos.Lock("proj")
+	entry, err := p.svc.deleteIfEmptyLocked("proj", brokenRefs{}, p.id)
+	unlock()
+	if entry != nil || err == nil {
+		t.Fatalf("entry=%v err=%v, want nil entry and an error", entry, err)
+	}
+	if msg := keptMessage("proj", err); !strings.Contains(msg, "internal error") || strings.Contains(msg, "disk on fire") {
+		t.Errorf("kept message: %q", msg)
+	}
+	if _, err := p.repos.Get("proj"); err != nil {
+		t.Fatalf("repository was deleted: %v", err)
+	}
+}
+
+// TestPushWrongTypes: objects that link to an object of the wrong type are
+// refused like git fsck would, whether the target is in the push or already
+// in the repository.
+func TestPushWrongTypes(t *testing.T) {
+	p := newPusher(t)
+	zero := plumbing.ZeroHash
+	base := p.commit("", "a.txt") // commit, tree, blob
+	p.push([]command{{zero, base[0], "refs/heads/main"}}, base)
+	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(9000, 0)}
+	commitOf := func(tree plumbing.Hash, parents ...plumbing.Hash) plumbing.Hash {
+		return gittest.Store(p.t, p.src, &object.Commit{Author: sig, Committer: sig, Message: "bad\n", TreeHash: tree, ParentHashes: parents})
+	}
+	newBlob := gittest.Blob(p.t, p.src, "fresh\n")
+	newTree := gittest.Store(p.t, p.src, &object.Tree{Entries: []object.TreeEntry{{Name: "f", Mode: filemode.Regular, Hash: newBlob}}})
+	dirIsBlob := gittest.Store(p.t, p.src, &object.Tree{Entries: []object.TreeEntry{{Name: "d", Mode: filemode.Dir, Hash: base[2]}}})
+	fileIsTree := gittest.Store(p.t, p.src, &object.Tree{Entries: []object.TreeEntry{{Name: "f", Mode: filemode.Regular, Hash: newTree}}})
+
+	// Each push sends exactly the objects listed, tip first; base's objects
+	// are already in the repository and aren't sent again.
+	cases := []struct {
+		name string
+		ref  string
+		objs []plumbing.Hash
+	}{
+		{"commit whose tree is a blob in the push", "refs/heads/bad", []plumbing.Hash{commitOf(newBlob), newBlob}},
+		{"commit whose tree is a blob in the repo", "refs/heads/bad", []plumbing.Hash{commitOf(base[2])}},
+		{"commit whose parent is a tree", "refs/heads/bad", []plumbing.Hash{commitOf(base[1], base[1])}},
+		{"dir entry that is a blob", "refs/heads/bad", []plumbing.Hash{commitOf(dirIsBlob, base[0]), dirIsBlob}},
+		{"file entry that is a tree", "refs/heads/bad", []plumbing.Hash{commitOf(fileIsTree, base[0]), fileIsTree, newTree, newBlob}},
+		{"tag that says commit but names a blob", "refs/tags/bad", []plumbing.Hash{p.tag("bad", base[2], plumbing.CommitObject)}},
+	}
+	for _, tc := range cases {
+		tip := tc.objs[0]
+		out := p.push([]command{{zero, tip, tc.ref}}, tc.objs)
+		if !strings.Contains(out, "ng "+tc.ref+" invalid objects") || p.stored(tip) {
+			t.Errorf("%s: %q", tc.name, out)
+		}
+	}
+
+	// A tag that tells the truth about a blob is fine.
+	good := p.tag("blob", base[2], plumbing.BlobObject)
+	if out := p.push([]command{{zero, good, "refs/tags/blob"}}, []plumbing.Hash{good}); !strings.Contains(out, "ok refs/tags/blob") {
+		t.Errorf("honest blob tag: %q", out)
 	}
 }

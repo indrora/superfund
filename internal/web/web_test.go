@@ -731,3 +731,25 @@ func TestLogHidesRemoteAddr(t *testing.T) {
 		reject(t, body, "192.0.2.7")
 	}
 }
+
+// TestIndexBusyRepository: the index page doesn't open a repository that a
+// delete or rename is waiting on (it would help keep it from moving), shows
+// it as busy instead, and closes what it does open, so on Windows the
+// repository can be renamed right after.
+func TestIndexBusyRepository(t *testing.T) {
+	f := newFixture(t)
+	f.repos.SetBusyWait(200 * time.Millisecond)
+	done := f.repos.HoldReaders("demo")
+	res, body := f.get(t, "/")
+	if res.StatusCode != http.StatusOK || !strings.Contains(body, "/repo/demo") || !strings.Contains(body, ">busy<") {
+		t.Errorf("index while demo is busy: status %d, body %.400q", res.StatusCode, body)
+	}
+	done()
+	res, body = f.get(t, "/")
+	if res.StatusCode != http.StatusOK || strings.Contains(body, ">busy<") {
+		t.Errorf("index after: status %d, body %.400q", res.StatusCode, body)
+	}
+	if _, err := f.repos.Rename("demo", "demo2"); err != nil {
+		t.Fatalf("rename after the index page: %v", err)
+	}
+}

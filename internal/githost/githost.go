@@ -49,6 +49,11 @@ type Service struct {
 	Repos *repo.Manager
 	Bus   *events.Bus
 	Log   *log.Logger
+
+	// beforeRefs, if set, runs in ReceivePack just before it takes the repo
+	// lock for step 6: tests use it to delete or replace the repo at exactly
+	// the moment a push is most exposed.
+	beforeRefs func()
 }
 
 // denied tells the client why (on stderr, which git prints as-is) and
@@ -162,18 +167,23 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 
 	// 4. Auto-create (§7.2 step 4). Two first pushes can race here; the loser
 	//    just uses the repo the winner made.
+	//    meta is the repo this push checks its objects against; step 6
+	//    makes sure it is still the one there.
 	created := false
 	if !exists {
 		unlock := s.Repos.Lock(name)
-		_, err := s.Repos.CreateLocked(name, repo.CreateOptions{})
-		unlock()
+		m, err := s.Repos.CreateLocked(name, repo.CreateOptions{})
 		switch {
 		case err == nil:
 			created = true
 		case errors.Is(err, repo.ErrExists):
-		default:
+			m, err = s.Repos.Get(name)
+		}
+		unlock()
+		if err != nil {
 			return err
 		}
+		meta = m
 		gr, err := s.Repos.Open(name)
 		if err != nil {
 			return err
@@ -181,20 +191,14 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 		st = gr.Storer
 	}
 
-	// 5. Objects, through a quarantine: kept only if complete and sound.
+	// 5. Objects, into a quarantine: kept (in step 6) only if complete and
+	//    sound.
 	var unpackErr error
+	var q *repo.Quarantine
 	if sess.PackExpected() {
 		var badPush error
-		unpackErr, badPush = s.receiveObjects(ctx, sess, name, st, cmds)
-		if unpackErr == nil && badPush == nil {
-			// go-git loads pack indexes once per storer; reopen so the
-			// pack that just moved in is visible.
-			gr, err := s.Repos.Open(name)
-			if err != nil {
-				return err
-			}
-			st = gr.Storer
-		}
+		q, unpackErr, badPush = s.receiveObjects(ctx, sess, name, st, cmds)
+		defer s.closeQuarantine(q, name)
 		if badPush != nil {
 			// The pack as a whole can't be trusted: refuse every ref.
 			s.Log.Info("push refused: bad objects", "repo", name, "who", id.Key.Name(), "err", badPush)
@@ -204,6 +208,44 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 					rejected[i] = rejectReason(badPush)
 				}
 			}
+		}
+	}
+
+	// 6. Objects and refs, under the repo lock so concurrent pushes
+	//    serialize here, and so the repo can't be deleted, renamed or
+	//    replaced while they land.
+	if s.beforeRefs != nil {
+		s.beforeRefs()
+	}
+	unlock := s.Repos.Lock(name)
+	// The lock was let go while the pack uploaded (and while CheckIncoming
+	// checked it against the repo as it was then). If the repo was deleted
+	// or renamed meanwhile, st still points at its old directory, and
+	// writing through it would make that directory again without metadata;
+	// if another repo took the name, the objects were checked against the
+	// wrong history. Either way nothing may land.
+	gone := false
+	if now, err := s.Repos.Get(name); err != nil || !now.SameRepo(meta) {
+		gone = true
+		sess.Message(fmt.Sprintf("Push refused, nothing was stored: repository %s was deleted, renamed or replaced while the push was running.", name))
+		for i := range rejected {
+			if rejected[i] == "" {
+				rejected[i] = "repository was deleted or replaced during the push"
+			}
+		}
+	} else if q != nil {
+		// receiveObjects only returns a quarantine that passed its checks.
+		if err := q.MoveInto(s.Repos, name); err != nil {
+			unpackErr = err
+		} else {
+			// go-git loads pack indexes once per storer; reopen so the
+			// pack that just moved in is visible.
+			gr, err := s.Repos.Open(name)
+			if err != nil {
+				unlock()
+				return err
+			}
+			st = gr.Storer
 		}
 	}
 	if unpackErr != nil {
@@ -219,9 +261,6 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 			}
 		}
 	}
-
-	// 6. Refs, under the repo lock so concurrent pushes serialize here.
-	unlock := s.Repos.Lock(name)
 	results := sess.UpdateRefs(st, rejected)
 	var updates []events.RefUpdate
 	for _, res := range results {
@@ -248,8 +287,9 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 		if _, err := s.Repos.BumpRefGen(name); err != nil {
 			s.Log.Warn("could not bump refgen", "repo", name, "err", err)
 		}
-	} else if created {
-		// Nothing landed: don't leave an empty repo behind.
+	} else if created && !gone {
+		// Nothing landed: don't leave an empty repo behind. (If the repo is
+		// gone, whatever holds the name now isn't ours to remove.)
 		if removed, err := s.Repos.RemoveIfEmptyLocked(name); err != nil {
 			s.Log.Warn("could not roll back auto-created repo", "repo", name, "err", err)
 		} else if removed {
@@ -289,24 +329,24 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 	return reportErr
 }
 
-// receiveObjects reads the push's pack into a quarantine, checks it with
-// gitutil.CheckIncoming against the repository st, and moves it in only if
-// that passes (§7.2). unpackErr means the pack couldn't be read or stored;
-// badPush means it was read but must not be kept (incomplete, or a tree
-// with an unsafe path). Either way, a failed push adds no objects.
+// receiveObjects reads the push's pack into a quarantine and checks it with
+// gitutil.CheckIncoming against the repository st (§7.2). It returns the
+// quarantine only if that passed; the caller moves it in under the repo lock
+// (step 6) and closes it. unpackErr means the pack couldn't be read or
+// stored; badPush means it was read but must not be kept (incomplete, or a
+// tree with an unsafe path). Either way, a failed push adds no objects.
 func (s *Service) receiveObjects(ctx context.Context, sess *gitproto.ReceiveSession, name string,
-	st storer.EncodedObjectStorer, cmds []gitproto.Command) (unpackErr, badPush error) {
+	st storer.EncodedObjectStorer, cmds []gitproto.Command) (q *repo.Quarantine, unpackErr, badPush error) {
 	q, err := s.Repos.NewQuarantine()
 	if err != nil {
-		return err, nil
+		return nil, err, nil
 	}
-	defer func() {
-		if err := q.Close(); err != nil {
-			s.Log.Warn("could not remove push quarantine", "repo", name, "err", err)
-		}
-	}()
+	fail := func(unpackErr, badPush error) (*repo.Quarantine, error, error) {
+		s.closeQuarantine(q, name)
+		return nil, unpackErr, badPush
+	}
 	if err := sess.ReadPack(ctx, q.Storer); err != nil {
-		return err, nil
+		return fail(err, nil)
 	}
 	var tips []plumbing.Hash
 	for _, c := range cmds {
@@ -315,14 +355,17 @@ func (s *Service) receiveObjects(ctx context.Context, sess *gitproto.ReceiveSess
 		}
 	}
 	if err := gitutil.CheckIncoming(ctx, st, q.Storer, tips); err != nil {
-		return nil, err
+		return fail(nil, err)
 	}
-	// Object files are named by their content, so moving them in needs no
-	// lock; refs are what concurrent pushes race on (step 6).
-	if err := q.MoveInto(s.Repos, name); err != nil {
-		return err, nil
+	return q, nil, nil
+}
+
+// closeQuarantine removes a push's quarantine (nil is fine), logging rather
+// than failing the push: tmp/ is emptied at startup anyway.
+func (s *Service) closeQuarantine(q *repo.Quarantine, name string) {
+	if err := q.Close(); err != nil {
+		s.Log.Warn("could not remove push quarantine", "repo", name, "err", err)
 	}
-	return nil, nil
 }
 
 // rejectReason is the short per-ref status for a refused pack.
@@ -484,12 +527,15 @@ can restore it.`, head.Short(), others, head.Short(), head.Short())
 // default branch, if no branch or tag is left; the caller holds the repo
 // lock. It re-reads the refs under that lock, since a concurrent push may
 // have added one since step 3. It returns a nil entry if the repository
-// stays, with the error if it stays only because trashing it failed.
+// stays, with the error if it stays only because its refs couldn't be read
+// or trashing it failed; either way the pusher is told (keptMessage).
 func (s *Service) deleteIfEmptyLocked(name string, st storer.ReferenceStorer, id Identity) (*repo.TrashEntry, error) {
 	left, err := refsAfter(st, nil, nil)
 	if err != nil {
+		// Unreadable refs must never pass for "none left", so the repo
+		// stays; but the default branch is already gone, so say why.
 		s.Log.Warn("could not list refs after deleting the default branch", "repo", name, "err", err)
-		return nil, nil
+		return nil, err
 	}
 	if len(left) > 0 {
 		return nil, nil // fixHEAD picks a new default branch

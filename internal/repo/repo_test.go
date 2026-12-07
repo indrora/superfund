@@ -301,3 +301,64 @@ func TestRemoveIfEmpty(t *testing.T) {
 		t.Errorf("recreate: %v", err)
 	}
 }
+
+// TestQuarantineMoveIntoGone: moving a push's objects into a repository that
+// was deleted (or renamed) since must fail, not make its directory again.
+func TestQuarantineMoveIntoGone(t *testing.T) {
+	m := newManager(t)
+	if _, err := m.Create("proj", CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	q, err := m.NewQuarantine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	obj := q.Storer.NewEncodedObject()
+	obj.SetType(plumbing.BlobObject)
+	w, _ := obj.Writer()
+	_, _ = w.Write([]byte("hello\n"))
+	_ = w.Close()
+	if _, err := q.Storer.SetEncodedObject(obj); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Delete("proj", "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := q.MoveInto(m, "proj"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("MoveInto a deleted repo: %v, want ErrNotFound", err)
+	}
+	if _, err := os.Stat(m.Path("proj")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("MoveInto made the deleted repo's directory again: %v", err)
+	}
+}
+
+// TestSameRepo: a repo made again under the same name is not the same repo,
+// even within one tick of a coarse clock; a renamed one keeps its identity.
+func TestSameRepo(t *testing.T) {
+	m := newManager(t)
+	fixed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	m.now = func() time.Time { return fixed }
+	a, err := m.Create("proj", CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Delete("proj", "test"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := m.Create("proj", CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.SameRepo(b) {
+		t.Error("a repo made again in the same instant counts as the same repo")
+	}
+	moved, err := m.Rename("proj", "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved.Instance != b.Instance || moved.Instance == "" {
+		t.Errorf("rename changed the instance: %q -> %q", b.Instance, moved.Instance)
+	}
+}
