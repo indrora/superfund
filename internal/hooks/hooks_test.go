@@ -479,12 +479,41 @@ func TestHookDisabledAndSkipped(t *testing.T) {
 
 // TestHookShutdown: when the server stops, the running hook is killed and
 // recorded, nothing else starts, and queued jobs are recorded as skipped
-// instead of vanishing.
+// instead of vanishing. Which jobs were running when it stopped also shows
+// the queue's limits: one hook at a time per repo, and at most
+// hooks.workers at once overall.
 func TestHookShutdown(t *testing.T) {
-	f := newFixture(t, func(c *config.Config) { c.Server.Hooks.Workers = 1 })
-	sha := f.commit("demo", "main", hookFiles(pick(sleepCmd, sleepSh)))
-	for range 3 {
-		f.push("demo", "main", sha)
+	for _, tc := range []struct {
+		name    string
+		workers int
+		pushes  []string // repo per push
+	}{
+		{"queued behind a running hook", 1, []string{"demo", "demo", "demo"}},
+		{"one at a time per repo", 4, []string{"demo", "demo", "demo"}},
+		{"worker limit across repos", 1, []string{"one", "two"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ran, skipped := runThenStop(t, tc.workers, tc.pushes)
+			if ran != 1 || skipped != len(tc.pushes)-1 {
+				t.Errorf("ran %d, skipped %d; want 1 and %d", ran, skipped, len(tc.pushes)-1)
+			}
+		})
+	}
+}
+
+// runThenStop pushes a slow hook to each repo in pushes, stops the server
+// once a hook is running, and counts the hook events recorded.
+func runThenStop(t *testing.T, workers int, pushes []string) (ran, skipped int) {
+	t.Helper()
+	f := newFixture(t, func(c *config.Config) { c.Server.Hooks.Workers = workers })
+	shas := map[string]string{}
+	for _, name := range pushes {
+		if shas[name] == "" {
+			shas[name] = f.commit(name, "main", hookFiles(pick(sleepCmd, sleepSh)))
+		}
+	}
+	for _, name := range pushes {
+		f.push(name, "main", shas[name])
 	}
 	// Wait until the first hook's checkout exists, i.e. it is running.
 	deadline := time.Now().Add(20 * time.Second)
@@ -505,8 +534,7 @@ func TestHookShutdown(t *testing.T) {
 		t.Errorf("shutdown took %v; the hook wasn't killed", took)
 	}
 
-	var ran, skipped int
-	for range 3 {
+	for range pushes {
 		ev := f.wait(5 * time.Second)
 		switch ev.Type {
 		case events.TypeHookRun:
@@ -525,10 +553,8 @@ func TestHookShutdown(t *testing.T) {
 			}
 		}
 	}
-	if ran != 1 || skipped != 2 {
-		t.Errorf("ran %d, skipped %d; want 1 and 2", ran, skipped)
-	}
 	if m, _ := filepath.Glob(filepath.Join(f.repos.TmpDir(), "hook-*")); len(m) != 0 {
 		t.Errorf("checkouts left behind: %v", m)
 	}
+	return ran, skipped
 }
