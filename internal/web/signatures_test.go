@@ -129,8 +129,10 @@ func TestSignatures(t *testing.T) {
 	expect(t, list, `class="sig verified"`, `class="sig unverified"`, "alice@laptop")
 
 	_, page := f.get(t, "/repo/signed/commit/"+first.String())
-	expect(t, page, `<details class="sig verified">`, "signed with a verified signature", "alice@laptop",
-		ssh.FingerprintSHA256(trustedSigner.PublicKey()))
+	// html/template writes "+" as "&#43;", and a random key's base64
+	// fingerprint has one about half the time.
+	fp := strings.ReplaceAll(ssh.FingerprintSHA256(trustedSigner.PublicKey()), "+", "&#43;")
+	expect(t, page, `<details class="sig verified">`, "signed with a verified signature", "alice@laptop", fp)
 	_, page = f.get(t, "/repo/signed/commit/"+second.String())
 	expect(t, page, `<details class="sig unverified">`, "couldn't be verified", "isn&#39;t registered on this server")
 
