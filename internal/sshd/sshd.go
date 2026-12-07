@@ -13,14 +13,13 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"charm.land/log/v2"
 	"charm.land/ssh"
 	"charm.land/wish/v2"
 	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/drain"
 	"github.com/indrora/superfund/internal/githost"
 	"github.com/indrora/superfund/internal/gitproto"
 	"github.com/indrora/superfund/internal/keys"
@@ -49,10 +48,9 @@ type Server struct {
 	log  *log.Logger
 
 	// Sessions in progress. The ssh library doesn't wait for handlers when
-	// it closes connections, so Shutdown does (sessions.Wait), and running
-	// counts them for logs and tests.
-	sessions sync.WaitGroup
-	running  atomic.Int32
+	// it closes connections, so Shutdown does (sessions.Wait); a session
+	// that starts once that has begun is refused.
+	sessions drain.Tracker
 }
 
 // DrainTimeout is how long Shutdown waits for handlers of sessions it cut
@@ -61,7 +59,7 @@ type Server struct {
 const DrainTimeout = 5 * time.Second
 
 // Running is the number of sessions in progress.
-func (s *Server) Running() int { return int(s.running.Load()) }
+func (s *Server) Running() int { return s.sessions.Running() }
 
 // New builds the server. The host key at server.ssh.host_key is generated
 // (ed25519) if it doesn't exist.
@@ -114,12 +112,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		err = s.srv.Close()
 	}
-	done := make(chan struct{})
-	go func() { s.sessions.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(DrainTimeout):
-		err = errors.Join(err, fmt.Errorf("sshd: %d sessions still running after shutdown", s.Running()))
+	if werr := s.sessions.Wait(DrainTimeout); werr != nil {
+		err = errors.Join(err, fmt.Errorf("sshd: sessions: %w", werr))
 	}
 	return err
 }
@@ -146,12 +140,14 @@ func (s *Server) authorize(ctx ssh.Context, pub ssh.PublicKey) bool {
 
 // handle runs one session.
 func (s *Server) handle(sess ssh.Session) {
-	s.sessions.Add(1)
-	s.running.Add(1)
-	defer func() {
-		s.running.Add(-1)
-		s.sessions.Done()
-	}()
+	if !s.sessions.Start() {
+		// Shutdown is already waiting for sessions; one that slipped in on
+		// an accepted connection wouldn't be waited for, so it doesn't run.
+		_, _ = io.WriteString(sess.Stderr(), "ERROR: server is shutting down; try again shortly\n")
+		_ = sess.Exit(1)
+		return
+	}
+	defer s.sessions.Done()
 	start := time.Now()
 	code := 1
 	raw := sess.RawCommand()

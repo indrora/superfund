@@ -1,12 +1,15 @@
 package sshd
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
+	"charm.land/ssh"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -53,5 +56,39 @@ func TestShutdownWaitsForSessions(t *testing.T) {
 	}
 	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("Shutdown took %v", took)
+	}
+}
+
+// lateSession is a session whose handler starts after Shutdown: only what
+// a refused session touches is implemented (the embedded nil Session
+// panics on anything else).
+type lateSession struct {
+	ssh.Session
+	stderr bytes.Buffer
+	code   int
+}
+
+func (l *lateSession) Stderr() io.ReadWriter    { return &l.stderr }
+func (l *lateSession) Exit(code int) error      { l.code = code; return nil }
+func (l *lateSession) RawCommand() string       { return "git-upload-pack 'x'" }
+func (l *lateSession) PublicKey() ssh.PublicKey { return nil }
+
+// A session whose handler starts once Shutdown has waited for the others
+// (an accepted connection racing the close) is refused, not run unwaited
+// while the caller closes the store.
+func TestSessionAfterShutdownRefused(t *testing.T) {
+	e := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := e.srv.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sess := &lateSession{}
+	e.srv.handle(sess)
+	if sess.code != 1 || !strings.Contains(sess.stderr.String(), "shutting down") {
+		t.Errorf("late session: exit %d, stderr %q", sess.code, sess.stderr.String())
+	}
+	if n := e.srv.Running(); n != 0 {
+		t.Errorf("%d sessions running", n)
 	}
 }

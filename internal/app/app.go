@@ -19,6 +19,7 @@ import (
 	"charm.land/log/v2"
 	"github.com/indrora/superfund/internal/archive"
 	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/drain"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/functl"
 	"github.com/indrora/superfund/internal/githost"
@@ -71,7 +72,7 @@ type App struct {
 	reloadMu sync.Mutex
 	wg       sync.WaitGroup
 	// httpActive counts web requests in progress (trackHTTP).
-	httpActive sync.WaitGroup
+	httpActive drain.Tracker
 }
 
 // New opens the data root, database, keyfile and repo manager, and
@@ -346,22 +347,24 @@ func (a *App) stopHTTP(srv *http.Server) stopper {
 		if err != nil {
 			_ = srv.Close() // cut off requests still running
 		}
-		done := make(chan struct{})
-		go func() { a.httpActive.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(sshd.DrainTimeout):
-			err = errors.Join(err, errors.New("requests still running after shutdown"))
+		if werr := a.httpActive.Wait(sshd.DrainTimeout); werr != nil {
+			err = errors.Join(err, fmt.Errorf("requests: %w", werr))
 		}
 		return err
 	}}
 }
 
 // trackHTTP counts requests in progress for shutdown (net/http doesn't
-// wait for handlers once Close has cut their connections).
+// wait for handlers once Close has cut their connections). A request on an
+// already-accepted connection that arrives once stopHTTP is draining is
+// refused, since nothing would wait for it.
 func (a *App) trackHTTP(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a.httpActive.Add(1)
+		if !a.httpActive.Start() {
+			w.Header().Set("Connection", "close")
+			http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		defer a.httpActive.Done()
 		h.ServeHTTP(w, r)
 	})

@@ -2,6 +2,7 @@ package web
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"html/template"
 	"io"
@@ -163,6 +164,55 @@ func (s *Server) openNamed(c *gin.Context, name string) (repo.Meta, *git.Reposit
 	return meta, r, nil
 }
 
+// busyRetryAfter is the Retry-After (seconds) sent while a repository is
+// busy: a move waits at most repo.DefaultBusyWait for its readers, so the
+// repository is usually back (or gone) within a few seconds.
+const busyRetryAfter = "5"
+
+// busyMessage explains a 503 for a repository being moved or deleted.
+const busyMessage = "This repository is busy (being moved or deleted); try again in a moment."
+
+// openFailed answers a request whose repository openNamed could not open:
+// 404 if there is no such repository, 503 with Retry-After while it is
+// being moved or deleted (repo.ErrInUse from OpenRead; nothing is wrong,
+// so nothing is logged as an error), 500 otherwise. Pages get an HTML
+// error page (html true); raw files, downloads and git clients get plain
+// text, which git shows to the user.
+func (s *Server) openFailed(c *gin.Context, name string, err error, html bool) {
+	switch {
+	case errors.Is(err, errNoRepo):
+		if html {
+			s.notFound(c, "No such repository.")
+		} else {
+			plainError(c, http.StatusNotFound, "repository not found")
+		}
+	case errors.Is(err, repo.ErrInUse):
+		s.log.Debug("repository busy", "repo", name, "path", c.Request.URL.Path)
+		c.Header("Retry-After", busyRetryAfter)
+		if html {
+			s.render(c, http.StatusServiceUnavailable, "error",
+				errorPage{base: s.base("Busy", ""), Status: http.StatusServiceUnavailable, Message: busyMessage})
+		} else {
+			plainError(c, http.StatusServiceUnavailable, busyMessage)
+		}
+	default:
+		if html {
+			s.serverError(c, err)
+		} else {
+			s.log.Error("open repo", "repo", name, "path", c.Request.URL.Path, "err", err)
+			plainError(c, http.StatusInternalServerError, "internal server error")
+		}
+	}
+}
+
+// plainError writes a one-line text/plain error. It sets Content-Type
+// itself because c.String keeps one already set (a git handler may have
+// set its protocol type before finding out it can't answer).
+func plainError(c *gin.Context, status int, msg string) {
+	c.Header("Content-Type", "text/plain; charset=utf-8")
+	c.String(status, msg+"\n")
+}
+
 // releaseRepos closes what openNamed opened for this request.
 func (s *Server) releaseRepos(c *gin.Context) {
 	closers, _ := c.Get(closersKey)
@@ -179,11 +229,8 @@ func (s *Server) releaseRepos(c *gin.Context) {
 // repo gives Rev == nil and ok=true.
 func (s *Server) openRepo(c *gin.Context, name, tab string) (*repoPage, *git.Repository, bool) {
 	meta, r, err := s.openNamed(c, name)
-	if errors.Is(err, errNoRepo) {
-		s.notFound(c, "No such repository.")
-		return nil, nil, false
-	} else if err != nil {
-		s.serverError(c, err)
+	if err != nil {
+		s.openFailed(c, name, err, true)
 		return nil, nil, false
 	}
 	p := &repoPage{base: s.base(name, "repos"), Repo: meta, Tab: tab}
@@ -452,12 +499,8 @@ func (s *Server) blob(c *gin.Context, name, rawPath string) {
 // image types get their real type; nothing is ever served as HTML (§14.3).
 func (s *Server) raw(c *gin.Context, name, rawPath string) {
 	_, r, err := s.openNamed(c, name)
-	if errors.Is(err, errNoRepo) {
-		c.String(http.StatusNotFound, "not found\n")
-		return
-	} else if err != nil {
-		s.log.Error("open repo", "repo", name, "err", err)
-		c.String(http.StatusInternalServerError, "internal server error\n")
+	if err != nil {
+		s.openFailed(c, name, err, false)
 		return
 	}
 	fpath, valid := cleanPath(rawPath)
@@ -568,6 +611,12 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 		// History of a path: parentage is simplified away, so no graph.
 		var cs []*object.Commit
 		cs, data.More, data.Partial, err = pathPage(c.Request.Context(), r, page.Rev.Commit, fpath, skip, commitsPerPage)
+		if errors.Is(err, context.Canceled) {
+			// The client went away mid-walk: nobody to render for, and
+			// nothing went wrong on our side worth a 500 and an error log.
+			c.Abort()
+			return
+		}
 		for _, c := range cs {
 			data.Rows = append(data.Rows, graphRow{Commit: c})
 		}
