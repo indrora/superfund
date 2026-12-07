@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -139,6 +140,47 @@ func TestSchemaVersion(t *testing.T) {
 	if s, err := Open(dir, log.New(io.Discard)); err == nil {
 		s.Close()
 		t.Fatal("opening a newer schema should fail")
+	}
+}
+
+func TestMovePrefix(t *testing.T) {
+	s := open(t, "")
+	defer s.Close()
+	// More than one batch, plus a neighbour that must not move.
+	for i := range moveBatch + 3 {
+		if err := s.Put(fmt.Appendf(nil, "ev/r/old/%04d", i), i, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Put([]byte("ev/r/older/x"), 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.MovePrefix(PrefixRepoEvents("old"), PrefixRepoEvents("new"))
+	if err != nil || n != moveBatch+3 {
+		t.Fatalf("moved %d, %v", n, err)
+	}
+	var v int
+	if err := s.Get([]byte("ev/r/new/0007"), &v); err != nil || v != 7 {
+		t.Fatalf("moved value = %d, %v", v, err)
+	}
+	if err := s.Get([]byte("ev/r/old/0007"), &v); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old key still there: %v", err)
+	}
+	if err := s.Get([]byte("ev/r/older/x"), &v); err != nil {
+		t.Fatalf("neighbour moved: %v", err)
+	}
+	// Expiry is kept.
+	if err := s.View(func(tx *Txn) error {
+		item, err := tx.txn.Get([]byte("ev/r/new/0000"))
+		if err != nil {
+			return err
+		}
+		if item.ExpiresAt() == 0 {
+			t.Error("TTL lost in move")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

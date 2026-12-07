@@ -214,6 +214,64 @@ func (s *Store) DropPrefix(prefixes ...[]byte) error {
 	return s.db.DropPrefix(prefixes...)
 }
 
+// moveBatch is how many entries MovePrefix moves per transaction, well under
+// Badger's transaction size limits.
+const moveBatch = 500
+
+// MovePrefix moves every key under from to the same suffix under to, keeping
+// each entry's expiry time, and returns how many entries moved. It works in
+// batches, so a crash part-way leaves some entries moved and some not, but
+// none lost or duplicated.
+func (s *Store) MovePrefix(from, to []byte) (int, error) {
+	if string(from) == string(to) {
+		return 0, nil
+	}
+	type kv struct {
+		key, val  []byte
+		expiresAt uint64
+	}
+	moved := 0
+	for {
+		var batch []kv
+		err := s.db.View(func(txn *badger.Txn) error {
+			opts := badger.DefaultIteratorOptions
+			opts.Prefix = from
+			it := txn.NewIterator(opts)
+			defer it.Close()
+			for it.Seek(from); it.ValidForPrefix(from) && len(batch) < moveBatch; it.Next() {
+				item := it.Item()
+				v, err := item.ValueCopy(nil)
+				if err != nil {
+					return err
+				}
+				batch = append(batch, kv{item.KeyCopy(nil), v, item.ExpiresAt()})
+			}
+			return nil
+		})
+		if err != nil || len(batch) == 0 {
+			return moved, err
+		}
+		err = s.Update(func(t *Txn) error {
+			for _, e := range batch {
+				newKey := append(append([]byte{}, to...), e.key[len(from):]...)
+				ent := badger.NewEntry(newKey, e.val)
+				ent.ExpiresAt = e.expiresAt
+				if err := t.txn.SetEntry(ent); err != nil {
+					return err
+				}
+				if err := t.txn.Delete(e.key); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return moved, err
+		}
+		moved += len(batch)
+	}
+}
+
 // RunGC reclaims value-log space every interval until ctx is done. Badger
 // never does this on its own.
 func (s *Store) RunGC(ctx context.Context, interval time.Duration) {
