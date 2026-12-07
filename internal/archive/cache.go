@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"charm.land/log/v2"
+	"github.com/indrora/superfund/internal/events"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -75,6 +76,67 @@ func (c *Cache) DropRepo(repo string) error {
 		return fmt.Errorf("archive: bad repo name %q", repo)
 	}
 	return os.RemoveAll(filepath.Join(c.dir, repo))
+}
+
+// Flush removes every cached archive, keeping the root itself.
+func (c *Cache) Flush() error {
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		errs = append(errs, os.RemoveAll(filepath.Join(c.dir, e.Name())))
+	}
+	return errors.Join(errs...)
+}
+
+// cacheFlushEvent is what `functl cache flush [repo]` publishes; Repo is
+// empty for "all repositories".
+const cacheFlushEvent = events.TypeAdminPrefix + "cache.flush"
+
+// Listen drops a repo's archives when it is deleted (by functl or by a push
+// removing its last branch) or renamed, and on `functl cache flush`, until ch
+// closes or ctx ends. Keys are content-addressed (commit or ref-state hash),
+// so a stale file is never wrong for a new repo of the same name; without
+// this, though, it is only reclaimed by eviction, and flush did nothing.
+func (c *Cache) Listen(ctx context.Context, ch <-chan events.Event) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			c.handle(ev)
+		}
+	}
+}
+
+func (c *Cache) handle(ev events.Event) {
+	var err error
+	switch ev.Type {
+	case events.TypeRepoDelete:
+		err = c.DropRepo(ev.Repo)
+	case events.TypeRepoRename:
+		var d events.ChangeData
+		if err = ev.Decode(&d); err == nil {
+			err = c.DropRepo(d.Before)
+		}
+	case cacheFlushEvent:
+		if ev.Repo == "" {
+			err = c.Flush()
+		} else {
+			err = c.DropRepo(ev.Repo)
+		}
+	default:
+		return
+	}
+	// On Windows a file being served can't be removed; eviction gets it later.
+	if err != nil {
+		c.log.Warn("archive cache: drop", "event", ev.Type, "repo", ev.Repo, "err", err)
+	}
 }
 
 // Size is the total size of cached files.
