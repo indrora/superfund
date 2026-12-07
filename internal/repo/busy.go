@@ -25,6 +25,13 @@ const (
 	busyMaxDelay   = 250 * time.Millisecond
 )
 
+// SetBusyWait sets how long moves wait for open readers (DefaultBusyWait
+// unless set). A negative d is taken as 0: try once, never wait. Set it
+// before the manager is shared.
+func (m *Manager) SetBusyWait(d time.Duration) {
+	m.busyWait = max(d, 0)
+}
+
 // draining counts, per repo name, moves waiting for its readers to close.
 // OpenRead refuses a draining repo, so a stream of new readers (a busy web
 // page, a CI fetching in a loop) can't keep the directory open forever.
