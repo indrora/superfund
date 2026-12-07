@@ -1,0 +1,477 @@
+// Package hooks runs in-repo post-push hooks (DESIGN.md §9): after a push,
+// .superfund/post-push from each updated ref's new tree runs in a throwaway
+// checkout, with a clean environment, a timeout, and (on Unix) dropped
+// privileges.
+package hooks
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"charm.land/log/v2"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/oklog/ulid/v2"
+
+	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/repo"
+)
+
+const (
+	// maxQueue bounds the jobs waiting per repo; a push storm beyond it is
+	// recorded as skipped rather than piling up without limit.
+	maxQueue = 64
+	// waitDelay is how long to wait for output pipes after the hook's
+	// process tree is gone (or killed).
+	waitDelay = 5 * time.Second
+)
+
+// Options are the service's dependencies.
+type Options struct {
+	Repos  *repo.Manager
+	Bus    *events.Bus
+	Config func() *config.Config
+	Log    *log.Logger
+	// LookPath finds interpreters on Windows; exec.LookPath if nil.
+	LookPath func(string) (string, error)
+}
+
+// job is one ref to run the hook for.
+type job struct {
+	repo   string
+	cmd    events.RefUpdate
+	pusher events.Actor
+	pushID string
+}
+
+// Service subscribes to push events and runs hooks.
+type Service struct {
+	opts Options
+	log  *log.Logger
+
+	credMu  sync.Mutex
+	credSet bool
+	credKey string
+	cred    *Credential
+	credErr error
+
+	mu     sync.Mutex
+	cond   *sync.Cond
+	queues map[string][]job // per-repo FIFO
+	busy   map[string]bool  // repo is queued in ready or being run
+	ready  []string         // repos with work, in arrival order
+	closed bool
+}
+
+// New makes the service. If hooks are on, the hooks user is resolved now, and
+// a user that can't be honored is an error: startup must fail rather than run
+// hooks as someone else (§9.4).
+func New(opts Options) (*Service, error) {
+	if opts.Repos == nil || opts.Bus == nil || opts.Config == nil {
+		return nil, errors.New("hooks: missing dependency")
+	}
+	if opts.Log == nil {
+		opts.Log = log.Default()
+	}
+	if opts.LookPath == nil {
+		opts.LookPath = exec.LookPath
+	}
+	s := &Service{opts: opts, log: opts.Log, queues: map[string][]job{}, busy: map[string]bool{}}
+	s.cond = sync.NewCond(&s.mu)
+	if cfg := opts.Config(); cfg.Server.Hooks.RunHooks {
+		if _, err := s.credential(cfg.Server.Hooks); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+// credential resolves (and caches) who hooks run as for the current
+// config, logging any warning once per distinct user/group setting.
+func (s *Service) credential(h config.HooksConfig) (*Credential, error) {
+	s.credMu.Lock()
+	defer s.credMu.Unlock()
+	key := h.User + "\x00" + h.Group
+	if s.credSet && s.credKey == key {
+		return s.cred, s.credErr
+	}
+	cred, warn, err := resolveCredential(h)
+	s.credSet, s.credKey, s.cred, s.credErr = true, key, cred, err
+	if warn != "" {
+		s.log.Warn(warn)
+	}
+	return cred, err
+}
+
+// Run subscribes to the bus and runs hooks until ctx ends. The worker count
+// is read once, at start.
+func (s *Service) Run(ctx context.Context) {
+	ch := s.opts.Bus.Subscribe("hooks", 256)
+	workers := max(s.opts.Config().Server.Hooks.Workers, 1)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() { s.worker(ctx) })
+	}
+	defer func() {
+		s.mu.Lock()
+		s.closed = true
+		s.cond.Broadcast()
+		s.mu.Unlock()
+		wg.Wait()
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			s.handle(ev)
+		}
+	}
+}
+
+// handle turns a push event into jobs. Mirror syncs publish mirror.sync, not
+// push, so they never get here: nobody with a key pushed that content.
+func (s *Service) handle(ev events.Event) {
+	if ev.Type != events.TypePush || ev.Repo == "" {
+		return
+	}
+	var d events.PushData
+	if err := ev.Decode(&d); err != nil {
+		s.log.Warn("undecodable push event", "repo", ev.Repo, "err", err)
+		return
+	}
+	if !s.enabled(ev.Repo) {
+		return
+	}
+	for _, c := range d.Commands {
+		if c.Kind == events.KindDelete || c.New == "" || c.New == plumbing.ZeroHash.String() {
+			continue
+		}
+		s.enqueue(job{repo: ev.Repo, cmd: c, pusher: ev.Actor, pushID: ev.ID})
+	}
+}
+
+// enabled applies §9.1: run_hooks=false wins; otherwise the repo's override.
+func (s *Service) enabled(name string) bool {
+	if !s.opts.Config().Server.Hooks.RunHooks {
+		return false
+	}
+	meta, err := s.opts.Repos.Get(name)
+	if err != nil || meta.Mirror {
+		return false
+	}
+	return meta.Hooks.Enabled == nil || *meta.Hooks.Enabled
+}
+
+func (s *Service) enqueue(j job) {
+	if !s.push(j) {
+		s.skip(j, "", fmt.Sprintf("too many hooks queued for this repository (%d)", maxQueue))
+	}
+}
+
+// push queues j; false means the repo's queue is full.
+func (s *Service) push(j job) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return true
+	}
+	if len(s.queues[j.repo]) >= maxQueue {
+		return false
+	}
+	s.queues[j.repo] = append(s.queues[j.repo], j)
+	if !s.busy[j.repo] {
+		s.busy[j.repo] = true
+		s.ready = append(s.ready, j.repo)
+		s.cond.Signal()
+	}
+	return true
+}
+
+// next blocks for the next job. A repo is handed to one worker at a time,
+// which keeps each repo's hooks in push order.
+func (s *Service) next() (job, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.ready) == 0 && !s.closed {
+		s.cond.Wait()
+	}
+	if s.closed {
+		return job{}, false
+	}
+	name := s.ready[0]
+	s.ready = s.ready[1:]
+	q := s.queues[name]
+	j := q[0]
+	if len(q) == 1 {
+		delete(s.queues, name)
+	} else {
+		s.queues[name] = q[1:]
+	}
+	return j, true
+}
+
+// done releases the repo: requeue it if more jobs arrived meanwhile.
+func (s *Service) done(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queues[name]) > 0 && !s.closed {
+		s.ready = append(s.ready, name)
+		s.cond.Signal()
+		return
+	}
+	delete(s.busy, name)
+}
+
+func (s *Service) worker(ctx context.Context) {
+	for {
+		j, ok := s.next()
+		if !ok {
+			return
+		}
+		s.run(ctx, j)
+		s.done(j.repo)
+	}
+}
+
+// QueueDepth is the number of jobs waiting, for functl status.
+func (s *Service) QueueDepth() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, q := range s.queues {
+		n += len(q)
+	}
+	return n
+}
+
+// settings are the effective per-run limits.
+type settings struct {
+	timeout   time.Duration
+	maxOutput int64
+}
+
+func effective(meta repo.Meta, h config.HooksConfig) settings {
+	st := settings{timeout: h.Timeout.D(), maxOutput: int64(h.MaxOutput)}
+	if meta.Hooks.Timeout != nil && *meta.Hooks.Timeout > 0 {
+		st.timeout = meta.Hooks.Timeout.D()
+	}
+	if meta.Hooks.MaxOutput != nil && *meta.Hooks.MaxOutput > 0 {
+		st.maxOutput = int64(*meta.Hooks.MaxOutput)
+	}
+	if st.timeout <= 0 {
+		st.timeout = time.Minute
+	}
+	return st
+}
+
+// run runs the hook for one job, recording hook.run or hook.skipped.
+func (s *Service) run(ctx context.Context, j job) {
+	// Settings may have changed since the job was queued.
+	if !s.enabled(j.repo) {
+		return
+	}
+	cfg := s.opts.Config()
+	meta, err := s.opts.Repos.Get(j.repo)
+	if err != nil {
+		return // deleted meanwhile
+	}
+	st := effective(meta, cfg.Server.Hooks)
+
+	tree, err := s.treeOf(j)
+	if err != nil {
+		s.log.Warn("hook: can't read pushed tree", "repo", j.repo, "ref", j.cmd.Ref, "err", err)
+		return
+	}
+	if tree == nil {
+		return // a tag pointing at a blob, or similar
+	}
+	sc, err := findScript(tree, runtime.GOOS, s.opts.LookPath)
+	var skip *errSkip
+	switch {
+	case errors.As(err, &skip):
+		s.skip(j, skip.path, skip.reason)
+		return
+	case err != nil:
+		s.log.Warn("hook: can't look for hook", "repo", j.repo, "ref", j.cmd.Ref, "err", err)
+		return
+	case sc == nil:
+		return // no hook in this tree
+	}
+	cred, err := s.credential(cfg.Server.Hooks)
+	if err != nil {
+		s.skip(j, sc.Path, err.Error())
+		return
+	}
+
+	res := events.HookRunData{Ref: j.cmd.Ref, SHA: j.cmd.New, Script: sc.Path,
+		Pusher: j.pusher.Name, PushID: j.pushID, Exit: -1}
+	start := time.Now()
+	s.execute(ctx, j, tree, sc, cred, st, &res)
+	res.Duration = time.Since(start).Round(time.Millisecond).String()
+	if ctx.Err() != nil && res.Error == "" && !res.TimedOut {
+		res.Error = "server shutting down"
+	}
+	s.publish(j, events.TypeHookRun, res)
+	s.log.Info("hook ran", "repo", j.repo, "ref", j.cmd.Ref, "exit", res.Exit,
+		"timed_out", res.TimedOut, "took", res.Duration, "err", res.Error)
+}
+
+// execute checks out the tree and runs the script, filling in res.
+func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *script, cred *Credential, st settings, res *events.HookRunData) {
+	dir := filepath.Join(s.opts.Repos.TmpDir(), "hook-"+strings.ToLower(ulid.Make().String()))
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		res.Error = "checkout: " + err.Error()
+		return
+	}
+	defer removeAll(dir, s.log)
+
+	err := checkout(tree, dir)
+	if err == nil {
+		err = handOver(dir, cred)
+	}
+	if err != nil {
+		res.Error = err.Error()
+		return
+	}
+
+	argv := sc.argv(dir)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = dir
+	cmd.Env = append(baseEnv(dir, sc.ExtraPath),
+		"HOME="+dir,
+		"SUPERFUND_REPO="+j.repo,
+		"SUPERFUND_REF="+j.cmd.Ref,
+		"SUPERFUND_OLD="+j.cmd.Old,
+		"SUPERFUND_NEW="+j.cmd.New,
+		"SUPERFUND_KIND="+j.cmd.Kind,
+		"SUPERFUND_PUSHER="+j.pusher.Name,
+		"SUPERFUND_PUSHER_FP="+j.pusher.Fingerprint,
+		"SUPERFUND_EVENT="+j.pushID,
+	)
+	old := j.cmd.Old
+	if old == "" {
+		old = plumbing.ZeroHash.String()
+	}
+	cmd.Stdin = strings.NewReader(old + " " + j.cmd.New + " " + j.cmd.Ref + "\n")
+	out := newCappedBuffer(st.maxOutput)
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.WaitDelay = waitDelay
+
+	pg, err := newProcGroup(cmd, cred)
+	if err != nil {
+		res.Error = err.Error()
+		return
+	}
+	defer pg.close()
+	if err := cmd.Start(); err != nil {
+		res.Error = "start: " + err.Error()
+		return
+	}
+	if err := pg.started(); err != nil {
+		_ = cmd.Wait()
+		res.Error = err.Error()
+		return
+	}
+
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- cmd.Wait() }()
+	timer := time.NewTimer(st.timeout)
+	defer timer.Stop()
+	var werr error
+	select {
+	case werr = <-waitErr:
+	case <-timer.C:
+		res.TimedOut = true
+		pg.kill()
+		werr = <-waitErr
+	case <-ctx.Done():
+		pg.kill()
+		werr = <-waitErr
+	}
+	res.Output, res.Truncated = out.Result()
+
+	var exitErr *exec.ExitError
+	switch {
+	case werr == nil:
+		res.Exit = 0
+	case errors.As(werr, &exitErr):
+		res.Exit = exitErr.ExitCode()
+	case errors.Is(werr, exec.ErrWaitDelay):
+		// The hook exited but left something holding its output open.
+		res.Exit = cmd.ProcessState.ExitCode()
+	default:
+		res.Error = werr.Error()
+	}
+	if res.TimedOut {
+		res.Exit = -1
+	}
+}
+
+// treeOf resolves the job's new sha to a tree, peeling annotated tags.
+// A tag of a blob or a tree-less object gives (nil, nil).
+func (s *Service) treeOf(j job) (*object.Tree, error) {
+	r, err := s.opts.Repos.Open(j.repo)
+	if err != nil {
+		return nil, err
+	}
+	obj, err := r.Object(plumbing.AnyObject, plumbing.NewHash(j.cmd.New))
+	if err != nil {
+		return nil, err
+	}
+	for range 16 { // tags of tags, bounded
+		switch o := obj.(type) {
+		case *object.Commit:
+			return o.Tree()
+		case *object.Tree:
+			return o, nil
+		case *object.Tag:
+			if obj, err = o.Object(); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, nil
+		}
+	}
+	return nil, errors.New("tag chain too long")
+}
+
+func (s *Service) skip(j job, path, reason string) {
+	s.publish(j, events.TypeHookSkipped, events.HookSkipData{Ref: j.cmd.Ref, SHA: j.cmd.New, Script: path, Reason: reason})
+	s.log.Warn("hook skipped", "repo", j.repo, "ref", j.cmd.Ref, "reason", reason)
+}
+
+func (s *Service) publish(j job, typ string, data any) {
+	ev, err := events.New(typ, j.repo, events.SystemActor, data)
+	if err != nil {
+		s.log.Error("hook event", "err", err)
+		return
+	}
+	_, _ = s.opts.Bus.Publish(ev)
+}
+
+// removeAll deletes a checkout. Windows may hold files briefly after the
+// job dies, so retry a little.
+func removeAll(dir string, logger *log.Logger) {
+	var err error
+	for i := range 5 {
+		if err = os.RemoveAll(dir); err == nil {
+			return
+		}
+		time.Sleep(time.Duration(i+1) * 100 * time.Millisecond)
+	}
+	logger.Warn("can't remove hook checkout; it will go at next startup", "dir", dir, "err", err)
+}
