@@ -527,3 +527,53 @@ func TestHookShutdown(t *testing.T) {
 		t.Errorf("checkouts left behind: %v", m)
 	}
 }
+
+// TestDroppedPushIsRecorded: a push the bus drops because the hook runner is
+// behind is recorded as skipped, not lost without a trace.
+func TestDroppedPushIsRecorded(t *testing.T) {
+	f := newFixture(t)
+	f.commit("demo", "main", hookFiles(pick(reportCmd, reportSh)))
+	f.commit("quiet", "main", hookFiles(pick(reportCmd, reportSh)))
+	off := false
+	if _, err := f.repos.Update("quiet", func(m *repo.Meta) error { m.Hooks.Enabled = &off; return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	// A second service whose subscription (room for one event) nobody
+	// reads: the first push fits, the rest are dropped. The pushes update
+	// no refs, so the fixture's own service runs nothing for them.
+	slow, err := New(Options{Repos: f.repos, Bus: f.bus, Config: func() *config.Config { return f.cfg }, Log: log.New(io.Discard)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := f.bus.Subscribe("slow", 1)
+	for _, name := range []string{"demo", "demo", "quiet"} {
+		ev, err := events.New(events.TypePush, name, events.Actor{Name: "alice"}, events.PushData{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.bus.Publish(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-sub.Missed:
+	default:
+		t.Fatal("no drop signalled")
+	}
+	slow.missed(sub.TakeMissed())
+
+	ev := f.wait(5 * time.Second)
+	var d events.HookSkipData
+	if err := ev.Decode(&d); err != nil || ev.Type != events.TypeHookSkipped || ev.Repo != "demo" || d.Reason != droppedEvents {
+		t.Fatalf("got %s %s %+v (%v), want hook.skipped for demo", ev.Type, ev.Repo, d, err)
+	}
+	// Hooks are off in quiet: nothing to record there.
+	select {
+	case ev := <-f.evs:
+		if strings.HasPrefix(ev.Type, "hook.") {
+			t.Errorf("unexpected %s for %s", ev.Type, ev.Repo)
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+}
