@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -16,8 +17,10 @@ import (
 	"charm.land/log/v2"
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/githost"
 	"github.com/indrora/superfund/internal/keys"
 	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/sshd"
 	"github.com/indrora/superfund/internal/store"
 )
 
@@ -25,6 +28,8 @@ import (
 const (
 	gcInterval    = 10 * time.Minute
 	purgeInterval = time.Hour
+	// shutdownGrace is how long open SSH sessions get to finish on shutdown.
+	shutdownGrace = 10 * time.Second
 )
 
 // App is a running Superfund instance.
@@ -35,6 +40,8 @@ type App struct {
 	Bus    *events.Bus
 	Repos  *repo.Manager
 	Keys   *keys.File
+	Git    *githost.Service
+	SSH    *sshd.Server
 
 	cfg    atomic.Pointer[config.Config]
 	admins atomic.Pointer[keys.Set]
@@ -86,6 +93,18 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 	}
 
 	if err := a.reconcile(cfg); err != nil {
+		return nil, err
+	}
+
+	a.Git = &githost.Service{Repos: a.Repos, Bus: a.Bus, Log: logger.WithPrefix("git")}
+	a.SSH, err = sshd.New(sshd.Options{
+		Git:    a.Git,
+		Keys:   func() *keys.Set { return a.Keys.Set() },
+		Admins: a.Admins,
+		Config: a.Config,
+		Log:    logger.WithPrefix("ssh"),
+	})
+	if err != nil {
 		return nil, err
 	}
 	logger.Info("ready",
@@ -146,8 +165,22 @@ func (a *App) reconcile(cfg *config.Config) error {
 	return nil
 }
 
-// Run starts background work and blocks until ctx is done.
+// Run starts the listeners and background work and blocks until ctx is
+// done. It fails fast if a listener can't bind.
 func (a *App) Run(ctx context.Context) error {
+	cfg := a.Config()
+	sshAddr := net.JoinHostPort(cfg.Server.SSH.Host, fmt.Sprint(cfg.Server.SSH.Port))
+	sshL, err := net.Listen("tcp", sshAddr)
+	if err != nil {
+		return fmt.Errorf("ssh listen: %w", err)
+	}
+	a.Log.Info("ssh listening", "addr", sshL.Addr().String())
+	a.goLoop(func() {
+		if err := a.SSH.Serve(sshL); err != nil {
+			a.Log.Error("ssh server stopped", "err", err)
+		}
+	})
+
 	if err := a.Keys.Watch(ctx); err != nil {
 		// Not fatal: `functl config reload` and SIGHUP still reload keys.
 		a.Log.Warn("cannot watch keyfile; edits need a reload to take effect", "err", err)
@@ -156,6 +189,11 @@ func (a *App) Run(ctx context.Context) error {
 	a.goLoop(func() { a.purgeLoop(ctx) })
 
 	<-ctx.Done()
+	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	if err := a.SSH.Shutdown(shutCtx); err != nil {
+		a.Log.Warn("ssh shutdown", "err", err)
+	}
 	return nil
 }
 
