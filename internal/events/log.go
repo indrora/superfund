@@ -149,9 +149,3 @@ func matchType(want, got string) bool {
 func (l *Log) MoveRepo(oldName, newName string) (int, error) {
 	return l.st.MovePrefix(store.PrefixRepoEvents(oldName), store.PrefixRepoEvents(newName))
 }
-
-// DropRepo deletes a repo's own event log (used when a trashed repo is
-// purged). Entries it put in the global log stay there.
-func (l *Log) DropRepo(name string) error {
-	return l.st.DropPrefix(store.PrefixRepoEvents(name))
-}
