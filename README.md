@@ -90,7 +90,7 @@ Files:
 * root/repos/... -> git repo data
 * root/trash/ -> deleted repos, until `trash_retention` runs out
 * root/index/ -> search index (zoekt shards); safe to delete, `functl reindex` rebuilds it
-* root/cache/ -> cached snapshots and bundles; safe to delete
+* root/cache/archives/ -> cached snapshots and bundles; safe to delete
 * root/tmp/ -> hook checkouts and incoming pushes; emptied at startup
 * root/autocert/ -> Let's Encrypt certificates, if `autocert_domains` is set
 
