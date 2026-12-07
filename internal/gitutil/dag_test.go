@@ -8,21 +8,65 @@ import (
 	"testing"
 
 	"github.com/go-git/go-billy/v5/osfs"
+	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
+	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/filesystem"
+	"github.com/go-git/go-git/v5/storage/memory"
 
 	"github.com/indrora/superfund/internal/gitutil/gittest"
 )
 
 // buildDAG generates a repository on disk, so the git command can be asked
 // the same questions.
+//
+// The history is built in memory and written out as a single pack: building
+// straight onto disk writes thousands of loose objects, which took seconds
+// per history (most of this file's run time) and made every later read slow.
 func buildDAG(t *testing.T, opts gittest.Options) (*gittest.DAG, string) {
 	t.Helper()
+	mem := memory.NewStorage()
+	dag := gittest.Build(t, mem, opts)
+
 	dir := t.TempDir()
 	st := filesystem.NewStorage(osfs.New(dir), cache.NewObjectLRUDefault())
-	dag := gittest.Build(t, st, opts)
+	if _, err := git.Init(st, nil); err != nil {
+		t.Fatal(err)
+	}
+	var objs []plumbing.Hash
+	iter, err := mem.IterEncodedObjects(plumbing.AnyObject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := iter.ForEach(func(o plumbing.EncodedObject) error {
+		objs = append(objs, o.Hash())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pw, err := st.PackfileWriter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := packfile.NewEncoder(pw, mem, false).Encode(objs, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := mem.IterReferences()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := refs.ForEach(st.SetReference); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	// Query through the same opener the server reads with.
 	r, closeRepo, err := OpenSnapshot(dir)
 	if err != nil {
