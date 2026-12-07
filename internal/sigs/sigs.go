@@ -65,7 +65,8 @@ func (i *Info) Label() string {
 	case Bad:
 		return "Bad signature"
 	default:
-		return "Signed"
+		// As GitHub and GitLab say it: signed, but not by anyone we know.
+		return "Unverified"
 	}
 }
 

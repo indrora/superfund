@@ -818,7 +818,7 @@ badges:
 | Badge | Meaning |
 |---|---|
 | **Verified** | An SSH signature (`gpg.format=ssh`, PROTOCOL.sshsig, namespace `git`, sha256/sha512), valid over the commit, made by a key in the **keys file or `admin_keys`**: the keys allowed to push here. |
-| **Signed** | Well-formed, but the signer can't be confirmed: an SSH key not registered here, or any GPG/X.509 signature. The server keeps no PGP keyring. The GPG issuer key ID is shown. |
+| **Unverified** | Well-formed, but the signer can't be confirmed: an SSH key not registered here, or any GPG/X.509 signature. The server keeps no PGP keyring. The GPG issuer key ID is shown. |
 | **Bad signature** | It doesn't match the commit (it was altered after signing) or can't be parsed. |
 
 - The commit page explains the result in a `<details>` popover: type, signer, key
@@ -827,7 +827,7 @@ badges:
 - The signer is the key's name in the keys file. Git's `allowed_signers` ties keys to email
   addresses; Superfund's keys have none, so the committer email is **not** checked against
   the key.
-- Removing a key from the keys file turns its old commits from Verified into Signed.
+- Removing a key from the keys file turns its old commits from Verified into Unverified.
 - Signed tags are checked by the same code (`sigs.Tag`) but not shown yet.
 - Not yet: a PGP keyring (`[server] pgp_keys`) to verify GPG signatures.
 

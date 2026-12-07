@@ -250,7 +250,10 @@ pre.plain { margin: 0; padding: var(--size-3); white-space: pre-wrap; overflow-w
 
 /* --- commit and diff ---------------------------------------------------------- */
 
-.commit > header { display: block; background: var(--bg-soft); padding: 12px; }
+/* visible: the signature popover must escape the box; the header rounds
+   its own top corners instead of relying on the box clipping them. */
+.box.commit { overflow: visible; }
+.commit > header { display: block; background: var(--bg-soft); padding: 12px; border-radius: var(--radius-3) var(--radius-3) 0 0; }
 .commit h2 { font-size: 17px; margin: 0; }
 .commit pre.body { margin: 8px 0 0; white-space: pre-wrap; font-size: 13px; color: var(--gray-8); }
 .commit dl.meta { display: grid; grid-template-columns: max-content 1fr; gap: 2px 16px; margin: 0; padding: 10px 12px; font-size: 13px; }

@@ -81,7 +81,7 @@ func TestSSHSignatures(t *testing.T) {
 		info.Fingerprint != ssh.FingerprintSHA256(trusted) || info.Label() != "Verified" {
 		t.Fatalf("trusted: %+v", info)
 	}
-	if info := Commit(c, distrust); info == nil || info.Status != Unverified || info.Label() != "Signed" {
+	if info := Commit(c, distrust); info == nil || info.Status != Unverified || info.Label() != "Unverified" {
 		t.Errorf("untrusted: %+v", info)
 	}
 
