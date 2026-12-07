@@ -111,7 +111,7 @@ class SfGraph extends HTMLElement {
       el.style.setProperty("--x", u.x);
       el.style.setProperty("--d", u.d);
       svg.append(el);
-      lanes = Math.max(lanes, u.x + 1, u.x + u.d + 1);
+      lanes = Math.max(lanes, u.x + 1, u.frag.startsWith("gf-c") ? u.x + u.d + 1 : 0); // curves reach x + d
     }
     this.style.setProperty("--w", lanes);
     this.append(svg);
