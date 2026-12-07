@@ -17,19 +17,19 @@ admin_keys= ["ssh-ed25519 ..."]
 
 [server.ssh]
 port=2323
-host=127.0.0.1
-user=git
+host="127.0.0.1"
+user="git"
 
 [server.http]
 port=8080
-host=127.0.0.1
+host="127.0.0.1"
 
 [server.hooks]
 # Run post-push hooks?
 run_hooks=true
 # Where to run them?
-user=nobody
-group=nobody
+user="nobody"
+group="nobody"
 
 
 [repos]
@@ -41,7 +41,7 @@ mirror_cadence="1d"
 
 [[repos.mirror]]
 # name for the repo
-name=myMirroredRepo
+name="myMirroredRepo"
 # where it comes from
 upstream="git+https://github.com/some/none"
 # mark a branch by attaching a new branch with $branchname-YYYY-MM-DD-hh-mm
@@ -66,12 +66,20 @@ Setting the "timestamp" options enables adding a git branch reference to mark th
 
 ## Usage
 
-Any key that is in the keyfile can push to any repo. If there is a file in the repo called `.push-keys`, only those keys may push.
+Any key that is in the keyfile can push to any repo; pushing to a repo that doesn't exist creates it. If the repo's default branch has a file called `.push-keys`, only keys in both the keyfile and `.push-keys` may push (admins always can). The `.push-keys` from *before* a push is the one that counts.
 
 ```sh
-git remote add superfun git+ssh://git@my.superfund.site/repo/myrepo.git
-git push main superfun
+git remote add superfun ssh://git@my.superfund.site:2323/repo/myrepo.git
+git push superfun main
 ```
+
+Anonymous clones go over HTTP (read-only):
+
+```sh
+git clone https://my.superfund.site/repo/myrepo.git
+```
+
+See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
 ## functl 
 
@@ -91,9 +99,9 @@ functl ,...
 usage:
 
 ```sh
-ssh git@my.superfund.site functl ...
+ssh -p 2323 git@my.superfund.site functl ...
 ```
 
 ## Web interface
 
-tl;dr it's aclone of cgit but with the ability to download a snapshot in zip/tar at a specific commit, head, etc. or download a bundle containing the history.
+tl;dr it's a clone of cgit but with the ability to download a snapshot in zip/tar at a specific commit, head, etc. or download a bundle containing the history.
