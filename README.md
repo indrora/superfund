@@ -1,0 +1,99 @@
+# Superfund: A git server for throwing shit onto the internet
+
+Superfund is a simple git server that provides 
+
+* An SSH interface to push code to
+* A web interface to read code/browse repositories
+
+## Structure
+
+config.toml:
+
+```toml
+[server]
+name="Super fun git server"
+# These keys can always push (except mirrors)
+admin_keys= ["ssh-ed25519 ..."]
+
+[server.ssh]
+port=2323
+host=127.0.0.1
+user=git
+
+[server.http]
+port=8080
+host=127.0.0.1
+
+[server.hooks]
+# Run post-push hooks?
+run_hooks=true
+# Where to run them?
+user=nobody
+group=nobody
+
+
+[repos]
+# Allowed SSH keys that are allowed to push 
+keyfile="my_keys"
+# Where to keep files
+root="my_repos"
+mirror_cadence="1d"
+
+[[repos.mirror]]
+# name for the repo
+name=myMirroredRepo
+# where it comes from
+upstream="git+https://github.com/some/none"
+# mark a branch by attaching a new branch with $branchname-YYYY-MM-DD-hh-mm
+timestamp=true
+timestamp_branch=["main"]
+cadence="2h"
+
+```
+
+Files:
+
+* keyfile: SSH authorized_keys file that says who can push
+* root: data root
+* root/db/ -> BadgerDB for accounting (logs, etc.)
+* root/repos/... -> git repo data
+
+## Mirror repos
+
+A mirror repo is a read-only pull of a remote; pushes are rejected. These are mirrored on a cadence, either on a per-repo or global basis. 
+
+Setting the "timestamp" options enables adding a git branch reference to mark the HEAD of specific branches after pulling. The timestamp is derived from the HEAD of that branch's most recent commit, rather than the timestamp of retrieval.
+
+## Usage
+
+Any key that is in the keyfile can push to any repo. If there is a file in the repo called `.push-keys`, only those keys may push.
+
+```sh
+git remote add superfun git+ssh://git@my.superfund.site/repo/myrepo.git
+git push main superfun
+```
+
+## functl 
+
+The tool `functl` is available to those who are on the admin ssh key list. 
+
+```
+functl key add ssh-ed25519....          # Add a key to the allowed keys
+functl key list                         # list keys that can push
+functl key del FINGERPRINT              # remove key by fingerprint
+functl repo lock REPO                   # mark a repository as "locked" (no pushes allowed)
+functl repo unlock REPO                 # mark a repository as unlocked
+functl repo delete REPO                 # Eradicate a repository from the list
+functl ,...
+
+```
+
+usage:
+
+```sh
+ssh git@my.superfund.site functl ...
+```
+
+## Web interface
+
+tl;dr it's aclone of cgit but with the ability to download a snapshot in zip/tar at a specific commit, head, etc. or download a bundle containing the history.
