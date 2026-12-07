@@ -382,6 +382,53 @@ func TestPagesReleaseRepos(t *testing.T) {
 	}
 }
 
+// While a repository is being moved (its readers drain, repo.ErrInUse),
+// every way of reading it answers 503 with Retry-After instead of a 500,
+// and comes back once the move is over.
+func TestBusyRepository(t *testing.T) {
+	f := newFixture(t)
+	done := f.repos.HoldReaders("demo")
+	paths := []string{
+		"/repo/demo", "/repo/demo/commits", "/repo/demo/raw/page.html",
+		"/repo/demo/snapshot/demo-main.zip", "/repo/demo.bundle",
+		"/repo/demo.git/info/refs?service=git-upload-pack",
+	}
+	check := func(res *http.Response, body, what string) {
+		t.Helper()
+		if res.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("%s: status %d, want 503", what, res.StatusCode)
+		}
+		if res.Header.Get("Retry-After") != "5" {
+			t.Errorf("%s: Retry-After %q", what, res.Header.Get("Retry-After"))
+		}
+		if !strings.Contains(body, "busy") {
+			t.Errorf("%s: body %.200q", what, body)
+		}
+	}
+	for _, p := range paths {
+		res, body := f.get(t, p)
+		check(res, body, p)
+	}
+	// The fetch itself: the 200 isn't sent before the repository opens.
+	res, err := http.Post(f.srv.URL+"/repo/demo.git/git-upload-pack", "application/x-git-upload-pack-request", strings.NewReader("0000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	check(res, string(b), "upload-pack POST")
+	if ct := res.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Errorf("upload-pack POST: Content-Type %q", ct)
+	}
+
+	done()
+	for _, p := range paths {
+		if res, _ := f.get(t, p); res.StatusCode != http.StatusOK {
+			t.Errorf("%s after the move: status %d", p, res.StatusCode)
+		}
+	}
+}
+
 func TestSmartHTTP(t *testing.T) {
 	f := newFixture(t)
 

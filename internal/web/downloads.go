@@ -1,7 +1,6 @@
 package web
 
 import (
-	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -57,12 +56,8 @@ func (p repoPage) BundleURL() string { return "/repo/" + p.Repo.Name + ".bundle"
 // error response on failure.
 func (s *Server) openForDownload(c *gin.Context, name string) (*git.Repository, bool) {
 	_, r, err := s.openNamed(c, name)
-	if errors.Is(err, errNoRepo) {
-		c.String(http.StatusNotFound, "repository not found\n")
-		return nil, false
-	} else if err != nil {
-		s.log.Error("open repo", "repo", name, "err", err)
-		c.String(http.StatusInternalServerError, "internal server error\n")
+	if err != nil {
+		s.openFailed(c, name, err, false)
 		return nil, false
 	}
 	return r, true

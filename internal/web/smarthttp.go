@@ -11,6 +11,7 @@ import (
 	"github.com/indrora/superfund/internal/githost"
 	"github.com/indrora/superfund/internal/gitproto"
 	"github.com/indrora/superfund/internal/names"
+	"github.com/indrora/superfund/internal/repo"
 )
 
 // maxUploadRequest bounds a git-upload-pack request body (wants and haves;
@@ -56,13 +57,13 @@ func (s *Server) infoRefs(c *gin.Context, name string) {
 		c.String(http.StatusForbidden, "this server only speaks smart HTTP; please use a newer git\n")
 		return
 	}
-	if !s.gitRepo(c, name) {
-		return
-	}
-	r, err := s.opts.Repos.Open(name)
+	// openNamed, like the pages: it refuses a repository being moved (503,
+	// and git shows the text to the user), and dispatch closes the
+	// repository when the request ends so the advertisement doesn't keep
+	// its files open.
+	_, r, err := s.openNamed(c, name)
 	if err != nil {
-		s.log.Error("open repo", "repo", name, "err", err)
-		c.String(http.StatusInternalServerError, "internal server error\n")
+		s.openFailed(c, name, err, false)
 		return
 	}
 	gitHeaders(c, "application/x-git-upload-pack-advertisement")
@@ -119,6 +120,14 @@ func (s *Server) uploadPack(c *gin.Context, name string) {
 	// From here on errors can only be reported inside the protocol, which
 	// UploadPack does (ERR packets / side-band) where it can.
 	err := s.opts.Git.UploadPack(c.Request.Context(), name, nil, gitproto.HTTPUpload, body, c.Writer, nil)
+	if err != nil && !c.Writer.Written() && errors.Is(err, repo.ErrInUse) {
+		// UploadPack couldn't open the repository (it is being moved) and
+		// wrote nothing: gin sends the 200 above only with the first byte,
+		// so the client can still get a 503 it understands instead of an
+		// empty 200 that git reports as a protocol error.
+		s.openFailed(c, name, err, false)
+		return
+	}
 	if err != nil && !errors.Is(err, githost.ErrDenied) {
 		s.log.Warn("http fetch failed", "repo", name, "ip", c.ClientIP(), "err", err)
 	}

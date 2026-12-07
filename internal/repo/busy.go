@@ -62,6 +62,14 @@ func (d *draining) active(name string) bool {
 	return d.n[name] > 0
 }
 
+// HoldReaders makes OpenRead refuse name with ErrInUse until done is
+// called, exactly as a move waiting for name's readers does. It exists so
+// tests of OpenRead's callers (the web server) can see a busy repository
+// on every OS; a real move only drains on Windows.
+func (m *Manager) HoldReaders(name string) (done func()) {
+	return m.drain.start(name)
+}
+
 // renameDir renames the directory of repo name from src to dst. If open
 // files block that (m.busy says so), it stops new OpenRead calls for name
 // and retries until the readers have closed, for at most m.busyWait, then
