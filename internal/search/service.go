@@ -42,12 +42,17 @@ type Service struct {
 	locks    kmutex.KMutex // one index run per repo at a time
 
 	mu      sync.Mutex
-	timers  map[string]*time.Timer // pending debounced runs
-	queued  map[string]bool        // waiting for a worker
-	running map[string]bool
-	force   map[string]bool // next run ignores "nothing changed"
+	tasks   map[string]*task // runs not started yet, at most one per repo
+	running int
 	work    chan string
 	closed  bool
+}
+
+// task is a repo's index run that hasn't started: debouncing while timer
+// is set, then waiting in work for a worker.
+type task struct {
+	timer *time.Timer
+	force bool // the run ignores "nothing changed"
 }
 
 // New opens the shard directory and its searcher. Call Run to start
@@ -70,9 +75,7 @@ func New(opts Options) (*Service, error) {
 	}
 	return &Service{
 		opts: opts, log: opts.Log, searcher: s,
-		timers: map[string]*time.Timer{}, queued: map[string]bool{},
-		running: map[string]bool{}, force: map[string]bool{},
-		work: make(chan string, 1024),
+		tasks: map[string]*task{}, work: make(chan string, 1024),
 	}, nil
 }
 
@@ -92,8 +95,10 @@ func (s *Service) Run(ctx context.Context) {
 	<-ctx.Done()
 	s.mu.Lock()
 	s.closed = true
-	for _, t := range s.timers {
-		t.Stop()
+	for _, t := range s.tasks {
+		if t.timer != nil {
+			t.timer.Stop()
+		}
 	}
 	s.mu.Unlock()
 	wg.Wait()
@@ -165,52 +170,46 @@ func (s *Service) catchUp() {
 // (search.debounce), restarting the wait if one is already pending, so a
 // burst of pushes produces one run. force skips the "nothing changed" check.
 func (s *Service) Enqueue(name string, force bool) {
-	if name == "" {
-		return
+	if name != "" {
+		s.schedule(name, force, s.opts.Config().Search.Debounce.D())
 	}
-	d := s.opts.Config().Search.Debounce.D()
+}
+
+// enqueueNow hands name to a worker without waiting.
+func (s *Service) enqueueNow(name string, force bool) { s.schedule(name, force, 0) }
+
+// schedule queues name for a worker after wait (0: now). A run already
+// queued absorbs the call: it hasn't read the refs yet. A debounce in
+// progress is restarted, or ended by a call that doesn't wait.
+func (s *Service) schedule(name string, force bool, wait time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return
 	}
-	if force {
-		s.force[name] = true
+	t, ok := s.tasks[name]
+	if !ok {
+		t = &task{}
+		s.tasks[name] = t
 	}
-	if t, ok := s.timers[name]; ok {
-		t.Reset(d)
-		return
-	}
-	s.timers[name] = time.AfterFunc(d, func() {
-		s.mu.Lock()
-		delete(s.timers, name)
-		s.mu.Unlock()
-		s.enqueueNow(name, false)
-	})
-}
-
-// enqueueNow hands name to a worker without waiting.
-func (s *Service) enqueueNow(name string, force bool) {
-	s.mu.Lock()
-	if s.closed || s.queued[name] {
-		if force {
-			s.force[name] = true
-		}
-		s.mu.Unlock()
-		return
-	}
-	if force {
-		s.force[name] = true
-	}
-	s.queued[name] = true
-	s.mu.Unlock()
-	select {
-	case s.work <- name:
+	t.force = t.force || force
+	switch {
+	case ok && t.timer == nil: // queued
+	case wait > 0 && t.timer != nil:
+		t.timer.Reset(wait)
+	case wait > 0:
+		t.timer = time.AfterFunc(wait, func() { s.schedule(name, false, 0) })
 	default:
-		s.mu.Lock()
-		delete(s.queued, name)
-		s.mu.Unlock()
-		s.log.Warn("search: queue full; skipping", "repo", name)
+		if t.timer != nil {
+			t.timer.Stop()
+			t.timer = nil
+		}
+		select {
+		case s.work <- name:
+		default:
+			delete(s.tasks, name)
+			s.log.Warn("search: queue full; skipping", "repo", name)
+		}
 	}
 }
 
@@ -238,7 +237,14 @@ func (s *Service) Reindex(name string) error {
 func (s *Service) QueueDepth() (pending, queued, running int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.timers), len(s.queued), len(s.running)
+	for _, t := range s.tasks {
+		if t.timer != nil {
+			pending++
+		} else {
+			queued++
+		}
+	}
+	return pending, queued, s.running
 }
 
 // State returns what was last indexed for a repo.
@@ -251,10 +257,9 @@ func (s *Service) worker(ctx context.Context) {
 			return
 		case name := <-s.work:
 			s.mu.Lock()
-			delete(s.queued, name)
-			force := s.force[name]
-			delete(s.force, name)
-			s.running[name] = true
+			force := s.tasks[name] != nil && s.tasks[name].force
+			delete(s.tasks, name)
+			s.running++
 			s.mu.Unlock()
 
 			if err := s.IndexRepo(ctx, name, force); err != nil && ctx.Err() == nil {
@@ -262,7 +267,7 @@ func (s *Service) worker(ctx context.Context) {
 			}
 
 			s.mu.Lock()
-			delete(s.running, name)
+			s.running--
 			s.mu.Unlock()
 		}
 	}
@@ -343,9 +348,9 @@ func (s *Service) saveState(name string, st State) {
 // Drop removes a repo's shards and index state.
 func (s *Service) Drop(name string) error {
 	s.mu.Lock()
-	if t, ok := s.timers[name]; ok {
-		t.Stop()
-		delete(s.timers, name)
+	if t := s.tasks[name]; t != nil && t.timer != nil { // a queued run finds the repo gone
+		t.timer.Stop()
+		delete(s.tasks, name)
 	}
 	s.mu.Unlock()
 	if s.opts.Store != nil {
