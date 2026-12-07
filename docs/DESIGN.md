@@ -471,6 +471,44 @@ then `.superfund/post-push` through `sh.exe` if one is on `PATH` (Git for Window
 - **Windows:** no drop (decided). Hooks run as the service account and a warning is logged
   at startup. **TODO:** restricted token / AppContainer / Job Object limits.
 
+### 9.5 As implemented in M7
+
+- `internal/hooks` subscribes to `push` events. Deleted refs are ignored, and so is any repo
+  flagged `mirror`. Whether hooks are enabled is checked when the push arrives and again
+  before the hook runs, so a `functl repo hooks --enabled off` takes effect for queued jobs.
+- **Queue:** each repo has a FIFO of at most 64 jobs. A full queue records `hook.skipped`.
+  Each repo is handed to one worker at a time, which keeps that repo's hooks in push order.
+  `hooks.workers` is read at startup. `functl status` shows the queue depth.
+- **Checkout:** go-git writes the tree to `root/tmp/hook-<ulid>` (mode 0700, chowned to the
+  hooks user). Every path is validated: no `..`, empty or absolute parts, no `\`, `:` or NUL,
+  and on Windows no trailing dots or spaces. Files are created with `O_EXCL`, so entries
+  that collide by case are refused. Symlinks are created only on Unix, and only after every
+  file is written, so nothing is ever written through one. Each symlink's parent must
+  resolve inside the checkout. Submodules are skipped.
+- **Environment:** on Unix, exactly `PATH` and `HOME` plus the `SUPERFUND_*` variables
+  above. Windows also needs `SystemRoot`, `ComSpec`, `PATHEXT`, `TEMP`/`TMP` and
+  `USERPROFILE` (the last three point at the checkout). Its `PATH` holds only the system
+  directories, plus `sh.exe`'s own directory when the hook runs through it.
+- **Killing:** on Unix, `Setpgid` plus `kill(-pgid, SIGKILL)`. This also runs after a normal
+  exit, so a hook can't leave a daemon behind. On Windows the process is created
+  **suspended**, put in a Job Object with `KILL_ON_JOB_CLOSE` and only then resumed, so
+  nothing escapes the job. A timeout calls `TerminateJobObject`. `WaitDelay` (5s) stops a
+  leftover holder of the output pipe from hanging the worker.
+- **Windows:** PowerShell also gets `-ExecutionPolicy Bypass`, because the default policy
+  refuses unsigned scripts. `powershell.exe` and `cmd.exe` are found under `%SystemRoot%`
+  before `PATH`.
+- **Privilege drop (Unix):** `hooks.user`/`group` are resolved when the server starts if
+  `run_hooks` is on. As root, hooks get that uid/gid and no supplementary groups. As
+  non-root, the configured user must be the server's own, otherwise **startup fails**. File
+  capabilities aren't detected, so run as root to drop. An empty `user` means "as the server"
+  (with a warning); `just dev-init` uses this. The hooks user needs search (`x`) permission on
+  `repos.root` and `root/tmp` to reach its checkout.
+- `hook.run` carries `{ref, sha, script, pusher, push_id, exit, duration, timed_out, output,
+  truncated, error}`. `exit` is -1 when the hook was killed or never started. `hook.skipped`
+  carries `{ref, sha, script, reason}`. Both use the system actor.
+- Tested on Windows, and on Linux (WSL) both as a normal user and as root, including the drop
+  to `nobody`.
+
 ---
 
 ## 10. Search (zoekt)
