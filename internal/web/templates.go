@@ -8,6 +8,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/indrora/superfund/internal/gitutil"
 )
 
 // parseTemplates builds one template set per page: the shared layout and
@@ -89,9 +91,7 @@ var funcs = template.FuncMap{
 }
 
 // shortHash abbreviates a commit hash for display, everywhere the same.
-func shortHash(h string) string {
-	return h[:min(len(h), 10)]
-}
+func shortHash(h string) string { return gitutil.ShortHash(h) }
 
 // escapePath escapes each segment of a repo path for use in a URL path.
 func escapePath(p string) string {

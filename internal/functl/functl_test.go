@@ -293,7 +293,7 @@ func TestLogStatusReloadCache(t *testing.T) {
 	if !strings.Contains(out, "    | building") || !strings.Contains(out, "    | ?]0;pwned?done") || strings.ContainsRune(out, 0x1b) {
 		t.Fatalf("log -v:\n%q", out)
 	}
-	if !strings.Contains(out, "main at 0123456: exit 1 in 5ms") {
+	if !strings.Contains(out, "main at 0123456789: exit 1 in 5ms") {
 		t.Fatalf("log -v summary:\n%s", out)
 	}
 
