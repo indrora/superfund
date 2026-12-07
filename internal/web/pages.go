@@ -2,6 +2,7 @@ package web
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"html/template"
 	"io"
@@ -610,6 +611,12 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 		// History of a path: parentage is simplified away, so no graph.
 		var cs []*object.Commit
 		cs, data.More, data.Partial, err = pathPage(c.Request.Context(), r, page.Rev.Commit, fpath, skip, commitsPerPage)
+		if errors.Is(err, context.Canceled) {
+			// The client went away mid-walk: nobody to render for, and
+			// nothing went wrong on our side worth a 500 and an error log.
+			c.Abort()
+			return
+		}
 		for _, c := range cs {
 			data.Rows = append(data.Rows, graphRow{Commit: c})
 		}

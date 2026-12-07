@@ -219,7 +219,8 @@ func subtreeHashes(c *object.Commit, dir string) map[string]plumbing.Hash {
 // lastChangeWalk commits; entries not resolved by then are left out.
 // Results are cached by commit and dir, which never go stale: also when the
 // bound was hit, since the same walk would stop at the same place again.
-// Only a walk cut short by the request ending isn't remembered.
+// Only a walk cut short by the request ending or by an unreadable parent
+// isn't remembered.
 func (s *Server) lastChanges(ctx context.Context, r *git.Repository, repoName string, c *object.Commit, dir string, names []string) map[string]*lastChange {
 	key := store.KeyLastChange(repoName, c.Hash.String(), dir)
 	cached := map[string]*lastChange{}
@@ -244,7 +245,11 @@ func (s *Server) lastChanges(ctx context.Context, r *git.Repository, repoName st
 		if cur.NumParents() > 0 {
 			p, err := cur.Parent(0)
 			if err != nil {
-				break
+				// Can't read further back (a missing or damaged object, or
+				// a read error). Show what was found, but don't cache it:
+				// the answer is incomplete and a later read may succeed.
+				s.log.Debug("last changes: stopped on parent", "repo", repoName, "commit", cur.Hash.String(), "err", err)
+				return out
 			}
 			parent = p
 		}
