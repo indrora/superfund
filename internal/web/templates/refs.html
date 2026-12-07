@@ -23,6 +23,7 @@
     <td class="name"><a href="/repo/{{$.Repo.Name}}/tree?h={{query .Name}}">{{.Name}}</a></td>
     <td class="msg"><a href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{.Subject}}</a></td>
     <td class="right muted when">{{template "time" .When}}</td>
+    <td class="right dl"><a href="{{$.TagSnapshotURL .Name "zip"}}">zip</a> <a href="{{$.TagSnapshotURL .Name "tar.gz"}}">tar.gz</a></td>
   </tr>
   {{else}}<tr><td class="blank">No tags.</td></tr>{{end}}
   </tbody>

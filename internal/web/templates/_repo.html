@@ -25,6 +25,14 @@
     <sf-copy><input readonly value="{{.HTTPURL}}" aria-label="HTTPS clone URL"></sf-copy>
     <label>SSH</label>
     <sf-copy><input readonly value="{{.SSHURL}}" aria-label="SSH clone URL"></sf-copy>
+    {{if .Rev}}
+    <label>Download {{.Rev.Name}}</label>
+    <div class="downloads">
+      <a class="button small" href="{{.SnapshotURL "zip"}}">ZIP</a>
+      <a class="button small" href="{{.SnapshotURL "tar.gz"}}">tar.gz</a>
+      <a class="button small" href="{{.BundleURL}}" title="All branches and tags as a git bundle">Bundle</a>
+    </div>
+    {{end}}
   </div>
 </details>
 {{end}}

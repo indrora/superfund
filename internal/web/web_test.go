@@ -1,12 +1,14 @@
 package web
 
 import (
+	"archive/zip"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/indrora/superfund/internal/archive"
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/githost"
@@ -72,13 +75,18 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 
+	archives, err := archive.NewCache(repos.ArchiveCacheDir(), repos.TmpDir(), func() int64 { return 1 << 30 }, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s, err := New(Options{
-		Repos:  repos,
-		Git:    &githost.Service{Repos: repos, Bus: bus, Log: logger},
-		Events: evlog,
-		Store:  st,
-		Config: func() *config.Config { return cfg },
-		Log:    logger,
+		Archives: archives,
+		Repos:    repos,
+		Git:      &githost.Service{Repos: repos, Bus: bus, Log: logger},
+		Events:   evlog,
+		Store:    st,
+		Config:   func() *config.Config { return cfg },
+		Log:      logger,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -376,5 +384,67 @@ func TestGitCloneOverHTTP(t *testing.T) {
 	}
 	if !strings.Contains(out, "push over SSH") && !strings.Contains(out, "403") {
 		t.Errorf("push error didn't explain itself:\n%s", out)
+	}
+}
+
+func TestDownloads(t *testing.T) {
+	f := newFixture(t)
+
+	// The summary's clone menu links the downloads.
+	_, body := f.get(t, "/repo/demo")
+	expect(t, body, `/repo/demo/snapshot/demo-main.zip`, `/repo/demo/snapshot/demo-main.tar.gz`, `/repo/demo.bundle`)
+
+	for i := range 2 { // second time round comes from the cache
+		res, body := f.get(t, "/repo/demo/snapshot/demo-main.zip")
+		if res.StatusCode != 200 || res.Header.Get("Content-Type") != "application/zip" {
+			t.Fatalf("zip #%d: %d %q", i, res.StatusCode, res.Header.Get("Content-Type"))
+		}
+		if !strings.Contains(res.Header.Get("Content-Disposition"), "demo-main.zip") {
+			t.Errorf("disposition %q", res.Header.Get("Content-Disposition"))
+		}
+		zr, err := zip.NewReader(strings.NewReader(body), int64(len(body)))
+		if err != nil {
+			t.Fatalf("zip #%d: %v", i, err)
+		}
+		var names []string
+		for _, zf := range zr.File {
+			names = append(names, zf.Name)
+		}
+		if !slices.ContainsFunc(names, func(n string) bool { return strings.HasSuffix(n, "/docs/guide.md") }) {
+			t.Errorf("zip #%d files: %v", i, names)
+		}
+		if i == 1 && res.ContentLength != int64(len(body)) {
+			t.Errorf("cached zip has Content-Length %d, body %d", res.ContentLength, len(body))
+		}
+	}
+
+	res, body := f.get(t, "/repo/demo/snapshot/whatever.tar.gz?h=main")
+	if res.StatusCode != 200 || len(body) < 2 || body[0] != 0x1f || body[1] != 0x8b {
+		t.Errorf("tar.gz: %d, %d bytes", res.StatusCode, len(body))
+	}
+	for _, p := range []string{"/repo/demo/snapshot/demo-main.rar", "/repo/demo/snapshot/demo-nobranch.zip", "/repo/nope/snapshot/nope-main.zip", "/repo/secret.bundle"} {
+		if res, _ := f.get(t, p); res.StatusCode != 404 {
+			t.Errorf("%s: status %d", p, res.StatusCode)
+		}
+	}
+
+	res, body = f.get(t, "/repo/demo.bundle")
+	if res.StatusCode != 200 || !strings.HasPrefix(body, "# v2 git bundle\n") || !strings.Contains(body, " refs/heads/main\n") {
+		t.Fatalf("bundle: %d %.80q", res.StatusCode, body)
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		return
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "demo.bundle"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(gitBin, "clone", "-q", filepath.Join(dir, "demo.bundle"), filepath.Join(dir, "c")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("clone from bundle: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "c", "page.html")); err != nil {
+		t.Error("bundle clone lacks page.html")
 	}
 }

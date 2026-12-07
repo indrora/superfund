@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"charm.land/log/v2"
+	"github.com/indrora/superfund/internal/archive"
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/functl"
@@ -129,13 +130,19 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 	if err != nil {
 		return nil, err
 	}
+	archives, err := archive.NewCache(a.Repos.ArchiveCacheDir(), a.Repos.TmpDir(),
+		func() int64 { return int64(a.Config().Cache.ArchiveMax) }, logger.WithPrefix("archive"))
+	if err != nil {
+		return nil, err
+	}
 	a.Web, err = web.New(web.Options{
-		Repos:  a.Repos,
-		Git:    a.Git,
-		Events: a.Events,
-		Store:  a.Store,
-		Config: a.Config,
-		Log:    logger.WithPrefix("web"),
+		Repos:    a.Repos,
+		Git:      a.Git,
+		Events:   a.Events,
+		Store:    a.Store,
+		Archives: archives,
+		Config:   a.Config,
+		Log:      logger.WithPrefix("web"),
 	})
 	if err != nil {
 		return nil, err

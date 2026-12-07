@@ -117,6 +117,8 @@ details .menu li a:hover { background: var(--bg-soft); }
 details .menu label { display: block; font-size: 12px; font-weight: 600; margin: 4px 0 2px; }
 
 sf-copy { display: flex; gap: 4px; }
+details .menu .downloads { display: flex; gap: 4px; }
+table.list td.dl { white-space: nowrap; font-size: 12px; }
 sf-copy input {
   flex: 1; min-width: 0; padding: 3px 6px;
   border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-soft); color: var(--fg);

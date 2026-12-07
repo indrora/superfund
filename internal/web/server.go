@@ -20,6 +20,7 @@ import (
 
 	"charm.land/log/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/indrora/superfund/internal/archive"
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/githost"
@@ -49,8 +50,10 @@ type Options struct {
 	Git    *githost.Service
 	Events *events.Log
 	Store  *store.Store // optional: caches tree last-change lookups
-	Config func() *config.Config
-	Log    *log.Logger
+	// Archives caches snapshots and bundles; nil builds them every time.
+	Archives *archive.Cache
+	Config   func() *config.Config
+	Log      *log.Logger
 }
 
 // Server is the web UI.
@@ -199,9 +202,15 @@ func (s *Server) static(c *gin.Context) {
 //	/repo/NAME/commit/SHA                 one commit
 //	/repo/NAME/refs                       branches and tags
 //	/repo/NAME/log                        event log
+//	/repo/NAME/snapshot/NAME-REF.zip      snapshot (.zip or .tar.gz)
+//	/repo/NAME.bundle                     git bundle
 func (s *Server) dispatch(c *gin.Context) {
 	rest := strings.TrimPrefix(c.Param("rest"), "/")
 	name, sub, _ := strings.Cut(rest, "/")
+	if strings.HasSuffix(name, ".bundle") && sub == "" {
+		s.bundle(c, strings.ToLower(strings.TrimSuffix(name, ".bundle")))
+		return
+	}
 	gitSuffix := strings.HasSuffix(name, ".git")
 	name = strings.ToLower(strings.TrimSuffix(name, ".git"))
 	if name == "" {
@@ -241,11 +250,17 @@ func (s *Server) dispatch(c *gin.Context) {
 		return
 	}
 
+	view, p, _ := strings.Cut(sub, "/")
+	if view == "snapshot" {
+		// Like clones, downloads may take a while: no page deadline.
+		s.snapshot(c, name, p)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(c.Request.Context(), requestTimeout)
 	defer cancel()
 	c.Request = c.Request.WithContext(ctx)
 
-	view, p, _ := strings.Cut(sub, "/")
 	switch view {
 	case "":
 		s.summary(c, name)
