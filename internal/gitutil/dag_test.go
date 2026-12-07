@@ -2,7 +2,6 @@ package gitutil
 
 import (
 	"context"
-	"math/rand/v2"
 	"os/exec"
 	"slices"
 	"strings"
@@ -87,17 +86,11 @@ func gitLines(t *testing.T, dir string, args ...string) []string {
 	return strings.Fields(string(out))
 }
 
-// samplePaths picks n of the history's files and directories, the same ones
-// for the same seed, plus a path that never existed. Each path costs a git
-// process; a sample catches the same simplification and ordering mistakes
-// as checking all few dozen paths of every history, in a third of the time.
-func samplePaths(dag *gittest.DAG, seed uint64, n int) []string {
+// allPaths lists every file and directory the history ever had, plus a path
+// that never existed. Each costs a git process, a few seconds in all: worth
+// it, as path history is what these histories exist to test.
+func allPaths(dag *gittest.DAG) []string {
 	all := append(append([]string{}, dag.Paths...), dag.Dirs...)
-	rng := rand.New(rand.NewPCG(seed, 0x5eed))
-	rng.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
-	if len(all) > n {
-		all = all[:n]
-	}
 	return append(all, "never/existed")
 }
 
@@ -107,7 +100,7 @@ func samplePaths(dag *gittest.DAG, seed uint64, n int) []string {
 // sharing a timestamp (scripted commits, skewed clocks).
 func TestSyntheticHistories(t *testing.T) {
 	if testing.Short() {
-		t.Skip("runs git once per sampled path; skipped with -short")
+		t.Skip("runs git once per path; skipped with -short")
 	}
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
@@ -179,10 +172,10 @@ func TestSyntheticHistories(t *testing.T) {
 				t.Fatalf("WalkCommits: %d commits, git rev-list --date-order: %d (or a different order)", len(got), len(want))
 			}
 
-			// The history of a sample of files and directories, and of a
+			// The history of every file and directory, and of a
 			// path that never existed, matches `git log -- path`: exactly,
 			// in order, unless timestamps tie, and then as a set.
-			for _, p := range samplePaths(dag, tc.opts.Seed, 10) {
+			for _, p := range allPaths(dag) {
 				want := gitLines(t, dir, "log", "--format=%H", dag.Main.String(), "--", p)
 				var got []string
 				_, complete, err := PathLog(ctx, st, dag.Main, p, 1<<20, func(c *object.Commit) error {
