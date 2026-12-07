@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"charm.land/log/v2"
+	"github.com/indrora/superfund/internal/fsutil"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -111,6 +112,43 @@ func TestFileAddRemove(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".bak"); err != nil {
 		t.Fatalf("no backup: %v", err)
+	}
+}
+
+// TestFileEditKeepsHandEdits checks that Add and Remove refuse to write
+// when the keyfile was changed by hand while they ran, instead of
+// overwriting (and so silently dropping) the hand edit.
+func TestFileEditKeepsHandEdits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys")
+	p1, l1 := genKey(t, "one")
+	if err := os.WriteFile(path, []byte(l1+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := OpenFile(path, quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each edit races a hand edit that appends a comment line.
+	editHook = func() {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			err = os.WriteFile(path, append(data, "# by hand\n"...), 0o644)
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	defer func() { editHook = nil }()
+
+	_, l2 := genKey(t, "two")
+	if _, err := f.Add(l2); !errors.Is(err, fsutil.ErrChanged) {
+		t.Errorf("Add during a hand edit: err = %v", err)
+	}
+	if _, err := f.Remove(Fingerprint(p1)); !errors.Is(err, fsutil.ErrChanged) {
+		t.Errorf("Remove during a hand edit: err = %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != l1+"\n# by hand\n# by hand\n" {
+		t.Fatalf("hand edits lost: file = %q", got)
 	}
 }
 
