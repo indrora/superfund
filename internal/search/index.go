@@ -264,6 +264,27 @@ func removeShards(indexDir, name, keep string) error {
 	return errors.Join(errs...)
 }
 
+// indexedRepos returns the names of repos with shards in indexDir (never
+// nil). Only shards named by shardPrefix count: a legacy "<repo>_v16" name
+// can't be told apart from a repo whose name contains "_v".
+func indexedRepos(indexDir string) (map[string]bool, error) {
+	names := map[string]bool{}
+	entries, err := os.ReadDir(indexDir)
+	if err != nil {
+		return names, err
+	}
+	for _, e := range entries {
+		esc, _, ok := strings.Cut(e.Name(), url.QueryEscape("@"))
+		if e.IsDir() || !ok {
+			continue
+		}
+		if name, err := url.QueryUnescape(esc); err == nil && name != "" {
+			names[name] = true
+		}
+	}
+	return names, nil
+}
+
 // dropShards deletes all of a repo's shards.
 func dropShards(indexDir, name string) error { return removeShards(indexDir, name, "") }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -83,8 +85,8 @@ func (s *Service) Run(ctx context.Context) {
 		wg.Go(func() { s.worker(ctx) })
 	}
 	if s.opts.Bus != nil {
-		ch := s.opts.Bus.Subscribe("search", 256).C
-		wg.Go(func() { s.listen(ctx, ch) })
+		sub := s.opts.Bus.Subscribe("search", 256)
+		wg.Go(func() { s.listen(ctx, sub) })
 	}
 	s.catchUp()
 	<-ctx.Done()
@@ -99,16 +101,22 @@ func (s *Service) Run(ctx context.Context) {
 }
 
 // listen turns events into index work (§10.1).
-func (s *Service) listen(ctx context.Context, ch <-chan events.Event) {
+func (s *Service) listen(ctx context.Context, sub *events.Subscription) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case ev, ok := <-ch:
+		case ev, ok := <-sub.C:
 			if !ok {
 				return
 			}
 			s.handle(ev)
+		case <-sub.Missed:
+			// We fell behind and the bus dropped events. Which pushes,
+			// renames or deletes they were doesn't matter: re-check every
+			// repo, as at startup.
+			s.log.Warn("search: missed events; re-checking every repo", "missed", len(sub.TakeMissed()))
+			s.catchUp()
 		}
 	}
 }
@@ -131,16 +139,25 @@ func (s *Service) handle(ev events.Event) {
 	}
 }
 
-// catchUp queues every repo whose index doesn't match its refs, e.g. after
-// pushes that happened while search was off or the index was deleted.
+// catchUp queues every repo, and every repo that still has shards, for a
+// check: the worker reindexes those whose refs changed since they were
+// indexed and drops the index of those that no longer exist. It makes up
+// for pushes, renames and deletes that happened while search was off or
+// whose events were dropped.
 func (s *Service) catchUp() {
 	metas, err := s.opts.Repos.List()
 	if err != nil {
 		s.log.Warn("search: list repos", "err", err)
-		return
+	}
+	indexed, err := indexedRepos(s.opts.Dir)
+	if err != nil {
+		s.log.Warn("search: list shards", "err", err)
 	}
 	for _, m := range metas {
-		s.enqueueNow(m.Name, false)
+		indexed[m.Name] = true
+	}
+	for _, name := range slices.Sorted(maps.Keys(indexed)) {
+		s.enqueueNow(name, false)
 	}
 }
 
