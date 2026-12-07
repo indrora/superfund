@@ -64,11 +64,9 @@ type Service struct {
 	opts Options
 	log  *log.Logger
 
-	credMu  sync.Mutex
-	credSet bool
-	credKey string
-	cred    *Credential
-	credErr error
+	// credential resolves who hooks run as, once: §9.5 fixes hooks.user
+	// and group when the server starts, so a reload doesn't change them.
+	credential func() (*Credential, error)
 
 	// The queue: each repo with work has one goroutine (drain) that runs
 	// its jobs in push order, and slots bounds how many hooks run at once.
@@ -98,29 +96,21 @@ func New(opts Options) (*Service, error) {
 		opts.LookPath = exec.LookPath
 	}
 	s := &Service{opts: opts, log: opts.Log, queues: map[string][]job{}}
-	if cfg := opts.Config(); cfg.Server.Hooks.RunHooks {
-		if _, err := s.credential(cfg.Server.Hooks); err != nil {
+	s.credential = sync.OnceValues(func() (*Credential, error) {
+		cred, warn, err := resolveCredential(opts.Config().Server.Hooks)
+		if warn != "" {
+			s.log.Warn(warn)
+		}
+		return cred, err
+	})
+	// With hooks off at startup, the user is resolved when a reload turns
+	// them on and the first hook runs; an error then skips that hook.
+	if opts.Config().Server.Hooks.RunHooks {
+		if _, err := s.credential(); err != nil {
 			return nil, err
 		}
 	}
 	return s, nil
-}
-
-// credential resolves (and caches) who hooks run as for the current
-// config, logging any warning once per distinct user/group setting.
-func (s *Service) credential(h config.HooksConfig) (*Credential, error) {
-	s.credMu.Lock()
-	defer s.credMu.Unlock()
-	key := h.User + "\x00" + h.Group
-	if s.credSet && s.credKey == key {
-		return s.cred, s.credErr
-	}
-	cred, warn, err := resolveCredential(h)
-	s.credSet, s.credKey, s.cred, s.credErr = true, key, cred, err
-	if warn != "" {
-		s.log.Warn(warn)
-	}
-	return cred, err
 }
 
 // Run subscribes to the bus and runs hooks until ctx ends. The worker count
@@ -331,7 +321,7 @@ func (s *Service) run(ctx context.Context, j job) {
 	case sc == nil:
 		return // no hook in this tree
 	}
-	cred, err := s.credential(cfg.Server.Hooks)
+	cred, err := s.credential()
 	if err != nil {
 		s.skip(j, sc.Path, err.Error())
 		return
