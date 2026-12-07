@@ -215,16 +215,35 @@ func (s *Server) openRepo(c *gin.Context, name, tab string) (*repoPage, *git.Rep
 	return p, r, true
 }
 
-func (p *repoPage) setPath(fpath string) {
-	p.Path = fpath
-	p.Crumbs = nil
-	if fpath == "" {
-		return
+// openPath is openRepo for the views of a path in the tree (tree, blob,
+// commits): it also cleans rawPath and sets View, Path and Crumbs.
+func (s *Server) openPath(c *gin.Context, name, tab, view, rawPath string) (*repoPage, *git.Repository, bool) {
+	p, r, ok := s.openRepo(c, name, tab)
+	if !ok {
+		return nil, nil, false
 	}
+	fpath, valid := cleanPath(rawPath)
+	if !valid {
+		s.notFound(c, "No such path.")
+		return nil, nil, false
+	}
+	p.View, p.Path = view, fpath
 	acc := ""
 	for part := range strings.SplitSeq(fpath, "/") {
+		if part == "" {
+			break // the root: no crumbs
+		}
 		acc = path.Join(acc, part)
 		p.Crumbs = append(p.Crumbs, crumb{Name: part, Path: acc})
+	}
+	return p, r, true
+}
+
+// setTitle titles the page "what · repo · site"; what "" leaves the
+// default, "repo · site".
+func (p *repoPage) setTitle(what string) {
+	if what != "" {
+		p.Title = what + " · " + p.Repo.Name + " · " + p.Site
 	}
 }
 
@@ -248,27 +267,17 @@ func (s *Server) tree(c *gin.Context, name, p string) {
 }
 
 func (s *Server) treeView(c *gin.Context, name, rawPath string, summary bool) {
-	page, r, ok := s.openRepo(c, name, "code")
+	page, r, ok := s.openPath(c, name, "code", "tree", rawPath)
 	if !ok {
 		return
 	}
-	fpath, valid := cleanPath(rawPath)
-	if !valid {
-		s.notFound(c, "No such path.")
-		return
+	fpath := page.Path
+	if summary && page.Repo.Description != "" {
+		page.Title = name + ": " + page.Repo.Description + " · " + page.Site
+	} else if !summary {
+		page.setTitle(fpath)
 	}
-	page.View = "tree"
-	page.setPath(fpath)
 	data := treePage{repoPage: *page}
-	if summary {
-		data.Title = name
-		if page.Repo.Description != "" {
-			data.Title += ": " + page.Repo.Description
-		}
-		data.Title += " · " + page.Site
-	} else {
-		data.Title = fpath + " · " + name + " · " + page.Site
-	}
 	if page.Rev == nil {
 		s.render(c, http.StatusOK, "empty", data)
 		return
@@ -385,17 +394,16 @@ var imageTypes = map[string]string{
 }
 
 func (s *Server) blob(c *gin.Context, name, rawPath string) {
-	page, _, ok := s.openRepo(c, name, "code")
+	page, _, ok := s.openPath(c, name, "code", "blob", rawPath)
 	if !ok {
 		return
 	}
-	fpath, valid := cleanPath(rawPath)
-	if !valid || page.Rev == nil {
+	fpath := page.Path
+	if page.Rev == nil {
 		s.notFound(c, "No such file.")
 		return
 	}
-	page.View = "blob"
-	page.setPath(fpath)
+	page.setTitle(fpath)
 	commit := page.Rev.Commit
 	if isDir(commit, fpath) {
 		c.Redirect(http.StatusFound, page.URL("tree", fpath))
@@ -410,7 +418,6 @@ func (s *Server) blob(c *gin.Context, name, rawPath string) {
 		return
 	}
 	data := blobPage{repoPage: *page, Name: path.Base(fpath), Size: size}
-	data.Title = fpath + " · " + name + " · " + page.Site
 	_, data.Image = imageTypes[strings.ToLower(path.Ext(fpath))]
 	switch {
 	case data.Image:
@@ -538,19 +545,13 @@ func (p commitsPage) listURL(all bool, n int) string {
 }
 
 func (s *Server) commits(c *gin.Context, name, rawPath string) {
-	page, r, ok := s.openRepo(c, name, "commits")
+	page, r, ok := s.openPath(c, name, "commits", "commits", rawPath)
 	if !ok {
 		return
 	}
-	fpath, valid := cleanPath(rawPath)
-	if !valid {
-		s.notFound(c, "No such path.")
-		return
-	}
-	page.View = "commits"
-	page.setPath(fpath)
+	fpath := page.Path
+	page.setTitle("Commits")
 	data := commitsPage{repoPage: *page, Page: 1}
-	data.Title = "Commits · " + name + " · " + page.Site
 	if page.Rev == nil {
 		s.render(c, http.StatusOK, "empty", treePage{repoPage: *page})
 		return
@@ -634,7 +635,7 @@ func (s *Server) commit(c *gin.Context, name, sha string) {
 	page.Rev = rv
 	data := commitView{repoPage: *page, Commit: commit, Subject: subject(commit.Message), Body: body(commit.Message),
 		Sig: sigs.Commit(commit, s.opts.TrustedKey)}
-	data.Title = data.Subject + " · " + name + " · " + page.Site
+	data.setTitle(data.Subject)
 	for _, p := range commit.ParentHashes {
 		data.Parents = append(data.Parents, p.String())
 	}
@@ -679,7 +680,7 @@ func (s *Server) refs(c *gin.Context, name string) {
 		return
 	}
 	data := *page
-	data.Title = "Branches and tags · " + name + " · " + page.Site
+	data.setTitle("Branches and tags")
 	if page.Rev != nil {
 		b, t, err := listRefs(r)
 		if err != nil {
@@ -726,7 +727,7 @@ func (s *Server) repoLog(c *gin.Context, name string) {
 		return
 	}
 	data := logPage{repoPage: *page, Rows: s.eventRows(evs, false), Next: next}
-	data.Title = "Log · " + name + " · " + page.Site
+	data.setTitle("Log")
 	s.render(c, http.StatusOK, "log", data)
 }
 

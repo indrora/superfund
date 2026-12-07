@@ -67,7 +67,7 @@ func (s *Server) repoSearch(c *gin.Context, name string) {
 		return
 	}
 	data := searchPage{repoPage: *page, Query: c.Query("q"), PerRepo: true}
-	data.Title = "Search · " + name + " · " + page.Site
+	data.setTitle("Search")
 	if s.opts.Search == nil {
 		data.Disabled = true
 		s.render(c, http.StatusOK, "search", data)
