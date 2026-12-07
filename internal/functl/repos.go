@@ -167,7 +167,7 @@ func repoRename(c *call) error {
 		return err
 	}
 	if _, err := c.b.Repos.Rename(m.Name, newName); err != nil {
-		return err
+		return inUse(m.Name, err)
 	}
 	moved, err := c.b.Events.MoveRepo(m.Name, newName)
 	if err != nil {
@@ -345,7 +345,7 @@ func repoDelete(c *call) error {
 	}
 	e, err := c.b.Repos.Delete(m.Name, c.id.Key.Name())
 	if err != nil {
-		return err
+		return inUse(m.Name, err)
 	}
 	c.publish(events.TypeRepoDelete, m.Name, events.ChangeData{Note: "trash " + e.ID})
 	c.printf("moved %s to the trash as %s (purged after %s; `functl trash restore %s` to undo)\n",

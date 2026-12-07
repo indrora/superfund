@@ -295,6 +295,16 @@ func (c *call) publish(typ, repoName string, data any) {
 	}
 }
 
+// inUse turns repo.ErrInUse from moving what (a repo name or trash id) into
+// a message that says what is going on and what to do, in place of the bare
+// sentinel; other errors pass through unchanged.
+func inUse(what string, err error) error {
+	if errors.Is(err, repo.ErrInUse) {
+		return fmt.Errorf("%s is in use (a clone, fetch or index build is reading it); try again", what)
+	}
+	return err
+}
+
 // repoName normalizes a repo name argument.
 func repoName(s string) (string, error) { return names.Normalize(s) }
 

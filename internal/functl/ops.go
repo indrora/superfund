@@ -61,7 +61,7 @@ func trashRestore(c *call) error {
 	}
 	m, err := c.b.Repos.Restore(pos[0], newName)
 	if err != nil {
-		return err
+		return inUse(pos[0], err)
 	}
 	c.publish(events.TypeRepoRestore, m.Name, events.ChangeData{Before: pos[0], After: m.Name})
 	c.printf("restored %s as %s\n", pos[0], m.Name)
@@ -94,7 +94,7 @@ func trashPurge(c *call) error {
 			}
 		}
 		if err := c.b.Repos.Purge(pos[0]); err != nil {
-			return err
+			return inUse(pos[0], err)
 		}
 		c.publish(events.TypeAdminTrashPurge, name, events.ChangeData{Before: pos[0]})
 		c.printf("purged %s permanently\n", pos[0])
