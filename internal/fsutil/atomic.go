@@ -2,6 +2,7 @@
 package fsutil
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -59,6 +60,65 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode, backup bool) (e
 	}
 	syncDir(dir)
 	return nil
+}
+
+// ErrChanged means EditFile found the file changed on disk by someone else
+// while it was being edited, and so left it alone.
+var ErrChanged = errors.New("changed on disk while editing; try again")
+
+// EditFile rewrites path with edit's result, atomically, keeping the previous
+// contents in path+".bak".
+//
+// edit gets the current contents, or nil if path doesn't exist (an empty file
+// comes as an empty, non-nil slice). If the file changes on disk while edit
+// runs, say because an admin saved it by hand, nothing is written and an
+// error wrapping ErrChanged is returned, so neither edit is silently lost. A
+// change landing between that final check and the rename can still be lost,
+// but that window is tiny next to the read-edit-write cycle.
+//
+// A new file gets perm; an existing one keeps its permissions. EditFile
+// doesn't serialize callers in this process; that's up to them.
+func EditFile(path string, perm os.FileMode, edit func(old []byte) ([]byte, error)) error {
+	if edit == nil {
+		return errors.New("fsutil: nil edit func")
+	}
+	old, err := readOrNil(path)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Stat(path); err == nil {
+		perm = info.Mode().Perm()
+	}
+	data, err := edit(old)
+	if err != nil {
+		return err
+	}
+	now, err := readOrNil(path)
+	if err != nil {
+		return err
+	}
+	if (old == nil) != (now == nil) || !bytes.Equal(old, now) {
+		return fmt.Errorf("%s: %w", path, ErrChanged)
+	}
+	if old != nil {
+		if err := WriteFileAtomic(path+".bak", old, perm, false); err != nil {
+			return fmt.Errorf("fsutil: backup %s: %w", path, err)
+		}
+	}
+	return WriteFileAtomic(path, data, perm, false)
+}
+
+// readOrNil reads path, returning nil (and no error) if it doesn't exist and
+// a non-nil slice if it does, even when it's empty.
+func readOrNil(path string) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err == nil && b == nil {
+		b = []byte{}
+	}
+	return b, err
 }
 
 // copyFile copies src to dst (overwriting dst). It returns an error wrapping
