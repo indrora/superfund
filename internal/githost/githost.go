@@ -21,6 +21,7 @@ import (
 	"github.com/indrora/superfund/internal/gitproto"
 	"github.com/indrora/superfund/internal/gitutil"
 	"github.com/indrora/superfund/internal/keys"
+	"github.com/indrora/superfund/internal/names"
 	"github.com/indrora/superfund/internal/repo"
 )
 
@@ -162,10 +163,30 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 		head = gitutil.HeadTarget(st)
 	}
 
-	// 5. Objects.
+	// 5. Objects, through a quarantine: kept only if complete and sound.
 	var unpackErr error
 	if sess.PackExpected() {
-		unpackErr = sess.ReadPack(ctx, st)
+		var badPush error
+		unpackErr, badPush = s.receiveObjects(ctx, sess, name, st, cmds)
+		if unpackErr == nil && badPush == nil {
+			// go-git loads pack indexes once per storer; reopen so the
+			// pack that just moved in is visible.
+			gr, err := s.Repos.Open(name)
+			if err != nil {
+				return err
+			}
+			st = gr.Storer
+		}
+		if badPush != nil {
+			// The pack as a whole can't be trusted: refuse every ref.
+			s.Log.Info("push refused: bad objects", "repo", name, "who", id.Key.Name(), "err", badPush)
+			sess.Message("Push refused, nothing was stored: " + badPush.Error())
+			for i := range rejected {
+				if rejected[i] == "" {
+					rejected[i] = rejectReason(badPush)
+				}
+			}
+		}
 	}
 	if unpackErr != nil {
 		for i := range rejected {
@@ -231,6 +252,53 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 		s.Log.Info("push", "repo", name, "who", id.Key.Name(), "refs", len(updates), "created", created)
 	}
 	return reportErr
+}
+
+// receiveObjects reads the push's pack into a quarantine, checks it with
+// gitutil.CheckIncoming against the repository st, and moves it in only if
+// that passes (§7.2). unpackErr means the pack couldn't be read or stored;
+// badPush means it was read but must not be kept (incomplete, or a tree
+// with an unsafe path). Either way, a failed push adds no objects.
+func (s *Service) receiveObjects(ctx context.Context, sess *gitproto.ReceiveSession, name string,
+	st storer.EncodedObjectStorer, cmds []gitproto.Command) (unpackErr, badPush error) {
+	q, err := s.Repos.NewQuarantine()
+	if err != nil {
+		return err, nil
+	}
+	defer func() {
+		if err := q.Close(); err != nil {
+			s.Log.Warn("could not remove push quarantine", "repo", name, "err", err)
+		}
+	}()
+	if err := sess.ReadPack(ctx, q.Storer); err != nil {
+		return err, nil
+	}
+	var tips []plumbing.Hash
+	for _, c := range cmds {
+		if !c.IsDelete() {
+			tips = append(tips, c.New)
+		}
+	}
+	if err := gitutil.CheckIncoming(ctx, st, q.Storer, tips); err != nil {
+		return nil, err
+	}
+	// Object files are named by their content, so moving them in needs no
+	// lock; refs are what concurrent pushes race on (step 6).
+	if err := q.MoveInto(s.Repos, name); err != nil {
+		return err, nil
+	}
+	return nil, nil
+}
+
+// rejectReason is the short per-ref status for a refused pack.
+func rejectReason(err error) string {
+	switch {
+	case errors.Is(err, gitutil.ErrIncomplete):
+		return "missing necessary objects"
+	case errors.Is(err, names.ErrUnsafePath):
+		return "tree contains an unsafe path"
+	}
+	return "invalid objects"
 }
 
 func (s *Service) publish(typ, name string, id Identity, data any) {
