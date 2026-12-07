@@ -275,6 +275,17 @@ func TestPages(t *testing.T) {
 		expect(t, log, "Initial commit", "Say hi")
 	})
 
+	t.Run("graph", func(t *testing.T) {
+		_, body := f.get(t, "/repo/demo/commits")
+		expect(t, body, `<svg width=`, `<circle class="g0"`, `class="reflabel head"`, ">main</a>", "All branches")
+		reject(t, body, "style=") // the CSP forbids inline styles
+		_, all := f.get(t, "/repo/demo/commits?all=1")
+		expect(t, all, "<svg", "Selected ref only", "Initial commit")
+		// History of a path is a plain list.
+		_, hist := f.get(t, "/repo/demo/commits/docs")
+		reject(t, hist, "<svg", "All branches")
+	})
+
 	t.Run("commit", func(t *testing.T) {
 		_, list := f.get(t, "/repo/demo/commits")
 		i := strings.Index(list, `/repo/demo/commit/`)

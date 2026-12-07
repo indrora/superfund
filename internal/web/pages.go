@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/names"
@@ -466,17 +467,36 @@ func (s *Server) raw(c *gin.Context, name, rawPath string) {
 
 type commitsPage struct {
 	repoPage
-	Commits []*object.Commit
+	Commits []*object.Commit // plain list (history of a path)
+	Graph   []graphRow       // graph view (whole history)
+	All     bool             // graph of every branch and tag
 	Page    int
 	More    bool
+	RowH    int
 }
 
 // PageURL links to another page of the same history.
-func (p commitsPage) PageURL(n int) string {
-	if n <= 1 {
-		return p.URL("commits", p.Path)
+func (p commitsPage) PageURL(n int) string { return p.listURL(p.All, n) }
+
+// AllURL toggles between this ref's history and every branch's.
+func (p commitsPage) AllURL() string { return p.listURL(!p.All, 1) }
+
+func (p commitsPage) listURL(all bool, n int) string {
+	u := p.URL("commits", p.Path)
+	add := func(param string) {
+		if strings.Contains(u, "?") {
+			u += "&" + param
+		} else {
+			u += "?" + param
+		}
 	}
-	return p.With("commits", p.Path, "page="+strconv.Itoa(n))
+	if all {
+		add("all=1")
+	}
+	if n > 1 {
+		add("page=" + strconv.Itoa(n))
+	}
+	return u
 }
 
 func (s *Server) commits(c *gin.Context, name, rawPath string) {
@@ -505,12 +525,36 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 		s.notFound(c, "That page is too far back; browse from an older commit instead.")
 		return
 	}
-	cs, more, err := commitPage(r, page.Rev.Commit, fpath, skip)
+	if fpath != "" {
+		// History of a path: parentage is simplified away, so no graph.
+		cs, more, err := commitPage(r, page.Rev.Commit, fpath, skip)
+		if err != nil {
+			s.serverError(c, err)
+			return
+		}
+		data.Commits, data.More = cs, more
+		s.render(c, http.StatusOK, "commits", data)
+		return
+	}
+
+	branches, tags, err := listRefs(r)
 	if err != nil {
 		s.serverError(c, err)
 		return
 	}
-	data.Commits, data.More = cs, more
+	data.All = c.Query("all") == "1"
+	tips := []plumbing.Hash{page.Rev.Commit.Hash}
+	if data.All {
+		if all := tipsOf(branches, tags); len(all) > 0 {
+			tips = all
+		}
+	}
+	data.RowH = graphRowH
+	data.Graph, data.More, err = graphPage(r, tips, skip, commitsPerPage, refLabels(branches, tags))
+	if err != nil {
+		s.serverError(c, err)
+		return
+	}
 	s.render(c, http.StatusOK, "commits", data)
 }
 

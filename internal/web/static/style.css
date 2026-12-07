@@ -277,6 +277,38 @@ table.diff tr.del td { background: var(--del-bg); }
 table.diff tr.del td.ln { background: var(--del-ln); }
 table.diff tr.hunk td { background: var(--hunk-bg); color: var(--muted); padding-top: 2px; padding-bottom: 2px; }
 
+/* Commit graph (graph.go). Rows have a fixed height so each row's SVG slice
+   meets the next; keep 34px in step with graphRowH. */
+table.graph td { height: 34px; padding-top: 0; padding-bottom: 0; vertical-align: middle; white-space: nowrap; }
+table.graph tr:hover td { background: transparent; }
+table.graph tr:hover td.msg, table.graph tr:hover td.who, table.graph tr:hover td.when { background: #f6f8fa80; }
+table.graph td.graph { padding: 0 4px 0 8px; width: 1px; max-width: 30rem; overflow: hidden; line-height: 0; }
+table.graph td.graph svg { display: block; overflow: visible; }
+table.graph td.msg { max-width: 0; overflow: hidden; text-overflow: ellipsis; }
+td.graph path { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+td.graph circle { fill: currentColor; stroke: currentColor; stroke-width: 2; }
+td.graph circle.merge { fill: var(--bg); }
+.g0 { color: var(--blue-6); }
+.g1 { color: var(--orange-6); }
+.g2 { color: var(--teal-6); }
+.g3 { color: var(--violet-6); }
+.g4 { color: var(--pink-6); }
+.g5 { color: var(--green-7); }
+.g6 { color: var(--yellow-8); }
+.g7 { color: var(--cyan-7); }
+
+.reflabel {
+  display: inline-block; font: 500 11px/17px var(--mono); padding: 0 6px; margin-right: 6px;
+  border: 1px solid var(--blue-3); border-radius: 2em; background: var(--blue-0); color: var(--blue-8);
+  vertical-align: 1px;
+}
+table.list td.msg a.reflabel { color: var(--blue-8); }
+.reflabel.head { border-color: var(--green-4); background: var(--green-0); color: var(--green-9); font-weight: 700; }
+table.list td.msg a.reflabel.head { color: var(--green-9); }
+.reflabel.tag { border-color: var(--yellow-4); background: var(--yellow-0); color: var(--yellow-9); }
+table.list td.msg a.reflabel.tag { color: var(--yellow-9); }
+.reflabel:hover { text-decoration: none; filter: brightness(0.96); }
+
 @media (max-width: 700px) {
   table.list td.when, table.list td.who, table.tree td.msg { display: none; }
   details.clone .menu { min-width: 280px; }
