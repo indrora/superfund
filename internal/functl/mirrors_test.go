@@ -157,7 +157,9 @@ func TestMirrorCommands(t *testing.T) {
 	}
 
 	// convert: works for the orphan we just made, and for a configured one.
-	fx.ok("mirror", "convert", "newone")
+	if out := fx.ok("mirror", "convert", "newone"); !strings.Contains(out, "newone is now an ordinary repository; pushes are accepted") {
+		t.Errorf("convert output = %q", out)
+	}
 	if meta, _ := fx.b.Repos.Get("newone"); meta.Mirror {
 		t.Error("convert left the mirror flag")
 	}

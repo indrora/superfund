@@ -244,6 +244,9 @@ func mirrorConvert(c *call) error {
 		return err
 	}
 	_ = ms.Forget(name)
+	// The generic change line (mirror "on" → "off") doesn't say what that
+	// means for the admin: spell it out.
+	c.printf("%s is now an ordinary repository; pushes are accepted\n", name)
 	return nil
 }
 
