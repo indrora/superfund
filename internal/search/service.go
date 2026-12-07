@@ -1,0 +1,323 @@
+package search
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"time"
+
+	"charm.land/log/v2"
+	"github.com/sourcegraph/zoekt"
+	zsearch "github.com/sourcegraph/zoekt/search"
+
+	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/store"
+)
+
+// indexTimeout bounds one repo's indexing run.
+const indexTimeout = 30 * time.Minute
+
+// Options are the service's dependencies.
+type Options struct {
+	Dir    string // shard directory (root/index)
+	Repos  *repo.Manager
+	Store  *store.Store
+	Bus    *events.Bus // optional: drives indexing from push/mirror/repo events
+	Config func() *config.Config
+	Log    *log.Logger
+}
+
+// Service indexes repos in the background and answers searches.
+type Service struct {
+	opts     Options
+	log      *log.Logger
+	searcher zoekt.Streamer
+
+	mu      sync.Mutex
+	timers  map[string]*time.Timer // pending debounced runs
+	queued  map[string]bool        // waiting for a worker
+	running map[string]bool
+	force   map[string]bool // next run ignores "nothing changed"
+	work    chan string
+	closed  bool
+}
+
+// New opens the shard directory and its searcher. Call Run to start
+// indexing.
+func New(opts Options) (*Service, error) {
+	if opts.Dir == "" || opts.Repos == nil || opts.Config == nil {
+		return nil, errors.New("search: missing dependency")
+	}
+	if opts.Log == nil {
+		opts.Log = log.Default()
+	}
+	if err := os.MkdirAll(opts.Dir, 0o750); err != nil {
+		return nil, fmt.Errorf("search: %w", err)
+	}
+	// The directory searcher watches the directory and picks up new and
+	// removed shards on its own.
+	s, err := zsearch.NewDirectorySearcher(opts.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("search: open index: %w", err)
+	}
+	return &Service{
+		opts: opts, log: opts.Log, searcher: s,
+		timers: map[string]*time.Timer{}, queued: map[string]bool{},
+		running: map[string]bool{}, force: map[string]bool{},
+		work: make(chan string, 1024),
+	}, nil
+}
+
+// Run starts the workers and the event subscription, and blocks until ctx
+// ends. Repos whose index is missing or stale are queued at startup.
+func (s *Service) Run(ctx context.Context) {
+	workers := max(1, s.opts.Config().Search.Workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() { s.worker(ctx) })
+	}
+	if s.opts.Bus != nil {
+		ch := s.opts.Bus.Subscribe("search", 256)
+		wg.Go(func() { s.listen(ctx, ch) })
+	}
+	s.catchUp()
+	<-ctx.Done()
+	s.mu.Lock()
+	s.closed = true
+	for _, t := range s.timers {
+		t.Stop()
+	}
+	s.mu.Unlock()
+	wg.Wait()
+	s.searcher.Close()
+}
+
+// listen turns events into index work (§10.1).
+func (s *Service) listen(ctx context.Context, ch <-chan events.Event) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			s.handle(ev)
+		}
+	}
+}
+
+func (s *Service) handle(ev events.Event) {
+	switch ev.Type {
+	case events.TypePush, events.TypeMirrorSync, events.TypeRepoRestore, events.TypeRepoCreate:
+		s.Enqueue(ev.Repo, false)
+	case events.TypeRepoSet:
+		// set-head changes which branch comes first.
+		s.Enqueue(ev.Repo, false)
+	case events.TypeRepoDelete:
+		s.Drop(ev.Repo)
+	case events.TypeRepoRename:
+		var d events.ChangeData
+		if err := ev.Decode(&d); err == nil && d.Before != "" {
+			s.Drop(d.Before)
+		}
+		s.Enqueue(ev.Repo, true)
+	}
+}
+
+// catchUp queues every repo whose index doesn't match its refs, e.g. after
+// pushes that happened while search was off or the index was deleted.
+func (s *Service) catchUp() {
+	metas, err := s.opts.Repos.List()
+	if err != nil {
+		s.log.Warn("search: list repos", "err", err)
+		return
+	}
+	for _, m := range metas {
+		s.enqueueNow(m.Name, false)
+	}
+}
+
+// Enqueue schedules an index run for name after the debounce period
+// (search.debounce), restarting the wait if one is already pending, so a
+// burst of pushes produces one run. force skips the "nothing changed" check.
+func (s *Service) Enqueue(name string, force bool) {
+	if name == "" {
+		return
+	}
+	d := s.opts.Config().Search.Debounce.D()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if force {
+		s.force[name] = true
+	}
+	if t, ok := s.timers[name]; ok {
+		t.Reset(d)
+		return
+	}
+	s.timers[name] = time.AfterFunc(d, func() {
+		s.mu.Lock()
+		delete(s.timers, name)
+		s.mu.Unlock()
+		s.enqueueNow(name, false)
+	})
+}
+
+// enqueueNow hands name to a worker without waiting.
+func (s *Service) enqueueNow(name string, force bool) {
+	s.mu.Lock()
+	if s.closed || s.queued[name] {
+		if force {
+			s.force[name] = true
+		}
+		s.mu.Unlock()
+		return
+	}
+	if force {
+		s.force[name] = true
+	}
+	s.queued[name] = true
+	s.mu.Unlock()
+	select {
+	case s.work <- name:
+	default:
+		s.mu.Lock()
+		delete(s.queued, name)
+		s.mu.Unlock()
+		s.log.Warn("search: queue full; skipping", "repo", name)
+	}
+}
+
+// Reindex queues name now, ignoring the debounce and "nothing changed".
+// An empty name reindexes everything.
+func (s *Service) Reindex(name string) error {
+	if name == "" {
+		metas, err := s.opts.Repos.List()
+		if err != nil {
+			return err
+		}
+		for _, m := range metas {
+			s.enqueueNow(m.Name, true)
+		}
+		return nil
+	}
+	if !s.opts.Repos.Exists(name) {
+		return fmt.Errorf("%w: %s", repo.ErrNotFound, name)
+	}
+	s.enqueueNow(name, true)
+	return nil
+}
+
+// QueueDepth reports pending (debouncing), queued and running runs.
+func (s *Service) QueueDepth() (pending, queued, running int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.timers), len(s.queued), len(s.running)
+}
+
+// State returns what was last indexed for a repo.
+func (s *Service) State(name string) (State, bool) { return loadState(s.opts.Store, name) }
+
+func (s *Service) worker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case name := <-s.work:
+			s.mu.Lock()
+			delete(s.queued, name)
+			force := s.force[name]
+			delete(s.force, name)
+			s.running[name] = true
+			s.mu.Unlock()
+
+			if err := s.IndexRepo(ctx, name, force); err != nil && ctx.Err() == nil {
+				s.log.Warn("search: index failed", "repo", name, "err", err)
+			}
+
+			s.mu.Lock()
+			delete(s.running, name)
+			s.mu.Unlock()
+		}
+	}
+}
+
+// IndexRepo indexes one repo now. Unless force is set it does nothing when
+// the selected refs are exactly what was indexed last time.
+func (s *Service) IndexRepo(ctx context.Context, name string, force bool) error {
+	meta, err := s.opts.Repos.Get(name)
+	if errors.Is(err, repo.ErrNotFound) {
+		return s.Drop(name)
+	} else if err != nil {
+		return err
+	}
+	r, err := s.opts.Repos.Open(name)
+	if err != nil {
+		return err
+	}
+	cfg := s.opts.Config()
+	refs, dropped, err := selectRefs(r, cfg.Search.MaxRefsPerRepo, meta.Mirror)
+	if err != nil {
+		return err
+	}
+	prev, _ := loadState(s.opts.Store, name)
+	if !force && sameRefs(prev, refs) {
+		return nil
+	}
+	if len(refs) == 0 {
+		// Empty repo (or every branch deleted): nothing to search.
+		s.saveState(name, State{Refs: map[string]string{}, IndexedAt: time.Now().UTC()})
+		return dropShards(s.opts.Dir, name)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, indexTimeout)
+	defer cancel()
+	start := time.Now()
+	docs, err := build(ctx, s.opts.Dir, name, r, refs)
+	st := State{Refs: map[string]string{}, Docs: docs, IndexedAt: time.Now().UTC(),
+		Took: time.Since(start).Round(time.Millisecond).String(), Truncated: dropped}
+	for _, ref := range refs {
+		st.Refs[ref.Name] = ref.Commit.Hash.String()
+	}
+	if err != nil {
+		st.Error = err.Error()
+		s.saveState(name, st)
+		return err
+	}
+	s.saveState(name, st)
+	s.log.Info("indexed", "repo", name, "refs", shortList(refs), "docs", docs, "took", st.Took)
+	if dropped > 0 {
+		s.log.Warn("search: ref cap reached; some refs aren't searchable", "repo", name, "left_out", dropped)
+	}
+	return nil
+}
+
+func (s *Service) saveState(name string, st State) {
+	if s.opts.Store == nil {
+		return
+	}
+	if err := s.opts.Store.Put(store.KeyIndexState(name), st, 0); err != nil {
+		s.log.Warn("search: save state", "repo", name, "err", err)
+	}
+}
+
+// Drop removes a repo's shards and index state.
+func (s *Service) Drop(name string) error {
+	s.mu.Lock()
+	if t, ok := s.timers[name]; ok {
+		t.Stop()
+		delete(s.timers, name)
+	}
+	s.mu.Unlock()
+	if s.opts.Store != nil {
+		_ = s.opts.Store.Delete(store.KeyIndexState(name))
+	}
+	return dropShards(s.opts.Dir, name)
+}

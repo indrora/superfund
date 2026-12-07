@@ -1,0 +1,266 @@
+package search
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"charm.land/log/v2"
+	"github.com/go-git/go-git/v5"
+	gitconfig "github.com/go-git/go-git/v5/config"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
+
+	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/store"
+)
+
+type fixture struct {
+	svc   *Service
+	repos *repo.Manager
+	t     *testing.T
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	logger := log.New(io.Discard)
+	root := t.TempDir()
+	st, err := store.Open("", logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	repos, err := repo.NewManager(root, st, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	svc, err := New(Options{Dir: filepath.Join(root, "index"), Repos: repos, Store: st,
+		Config: func() *config.Config { return cfg }, Log: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// zoekt closes unloaded shards from GC finalizers; on Windows the
+		// files stay mapped (and undeletable) until those run.
+		svc.searcher.Close()
+		runtime.GC()
+		runtime.GC()
+		time.Sleep(50 * time.Millisecond)
+	})
+	return &fixture{svc: svc, repos: repos, t: t}
+}
+
+// commit writes files into a scratch worktree (one per repo, reused across
+// calls) and fetches the result into the bare repo as branch.
+func (f *fixture) commit(name, branch string, files map[string]string, when time.Time) plumbing.Hash {
+	t := f.t
+	t.Helper()
+	if !f.repos.Exists(name) {
+		if _, err := f.repos.Create(name, repo.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wtDir := filepath.Join(f.repos.TmpDir(), "wt-"+name)
+	wt, err := git.PlainOpen(wtDir)
+	if err != nil {
+		if wt, err = git.PlainInit(wtDir, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, _ := wt.Worktree()
+	for p, content := range files {
+		full := filepath.Join(wtDir, filepath.FromSlash(p))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Add(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sig := &object.Signature{Name: "T", Email: "t@example.com", When: when}
+	h, err := w.Commit("commit", &git.CommitOptions{Author: sig, Committer: sig, AllowEmptyCommits: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare, err := git.PlainOpen(f.repos.Path(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bare.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName(branch), h)); err == nil {
+		// Objects first: fetch them, then the ref above is valid.
+	}
+	_ = bare.DeleteRemote("wt")
+	if _, err := bare.CreateRemote(&gitconfig.RemoteConfig{Name: "wt", URLs: []string{wtDir}}); err != nil {
+		t.Fatal(err)
+	}
+	spec := gitconfig.RefSpec("+" + h.String() + ":refs/heads/" + branch)
+	if err := bare.Fetch(&git.FetchOptions{RemoteName: "wt", RefSpecs: []gitconfig.RefSpec{spec}}); err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+		// Fetching by sha needs the server to allow it; fall back to the
+		// worktree's HEAD branch.
+		spec = gitconfig.RefSpec("+refs/heads/master:refs/heads/" + branch)
+		if err := bare.Fetch(&git.FetchOptions{RemoteName: "wt", RefSpecs: []gitconfig.RefSpec{spec}}); err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+			t.Fatal(err)
+		}
+	}
+	return h
+}
+
+// search waits (briefly) for the directory searcher to load new shards.
+func (f *fixture) search(req Request, wantFiles int) *Results {
+	f.t.Helper()
+	var res *Results
+	var err error
+	for range 100 {
+		res, err = f.svc.Search(context.Background(), req)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if len(res.Files) == wantFiles {
+			return res
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	f.t.Fatalf("search %+v: got %d files, want %d", req, len(res.Files), wantFiles)
+	return nil
+}
+
+var t0 = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func TestSelectRefs(t *testing.T) {
+	f := newFixture(t)
+	f.commit("r", "main", map[string]string{"a": "1"}, t0)
+	f.commit("r", "older", map[string]string{"a": "2"}, t0.Add(-time.Hour))
+	f.commit("r", "newer", map[string]string{"a": "3"}, t0.Add(time.Hour))
+	f.commit("r", "main-rewritten-2026-01-01-00-00", map[string]string{"a": "4"}, t0.Add(2*time.Hour))
+	r, err := f.repos.Open("r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := func(refs []selectedRef) string {
+		var out []string
+		for _, r := range refs {
+			out = append(out, r.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	refs, dropped, err := selectRefs(r, 64, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := names(refs); got != "main,main-rewritten-2026-01-01-00-00,newer,older" || dropped != 0 {
+		t.Errorf("normal repo: %s (dropped %d)", got, dropped)
+	}
+	refs, _, _ = selectRefs(r, 64, true)
+	if got := names(refs); got != "main,newer,older" {
+		t.Errorf("mirror: %s", got)
+	}
+	refs, dropped, _ = selectRefs(r, 2, true)
+	if got := names(refs); got != "main,newer" || dropped != 1 {
+		t.Errorf("capped: %s (dropped %d)", got, dropped)
+	}
+}
+
+func TestIndexAndSearch(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.commit("alpha", "main", map[string]string{
+		"main.go":    "package main\n\nfunc main() {\n\tprintln(\"needle in alpha\")\n}\n",
+		"docs/x.txt": "nothing to see\n",
+	}, t0)
+	f.commit("alpha", "feature", map[string]string{"extra.txt": "a second needle\n"}, t0.Add(time.Hour))
+	f.commit("beta", "main", map[string]string{"b.txt": "beta has a needle too\n"}, t0)
+
+	for _, n := range []string{"alpha", "beta"} {
+		if err := f.svc.IndexRepo(ctx, n, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, ok := f.svc.State("alpha")
+	if !ok || len(st.Refs) != 2 || st.Error != "" {
+		t.Fatalf("state = %+v", st)
+	}
+
+	res := f.search(Request{Query: "needle"}, 3)
+	var mainGo *File
+	for i := range res.Files {
+		if res.Files[i].Path == "main.go" {
+			mainGo = &res.Files[i]
+		}
+	}
+	if mainGo == nil || mainGo.Repo != "alpha" {
+		t.Fatalf("no alpha/main.go in %+v", res.Files)
+	}
+	// main.go is identical on both branches: one document, both branches.
+	if strings.Join(mainGo.Branches, ",") != "main,feature" {
+		t.Errorf("branches = %v", mainGo.Branches)
+	}
+	var hit *Line
+	for ci := range mainGo.Chunks {
+		for li := range mainGo.Chunks[ci].Lines {
+			l := &mainGo.Chunks[ci].Lines[li]
+			for _, p := range l.Parts {
+				if p.Hit {
+					hit = l
+				}
+			}
+		}
+	}
+	if hit == nil || hit.Number != 4 {
+		t.Fatalf("hit line = %+v", hit)
+	}
+	var joined strings.Builder
+	for _, p := range hit.Parts {
+		if p.Hit {
+			joined.WriteString("[" + p.Text + "]")
+		} else {
+			joined.WriteString(p.Text)
+		}
+	}
+	if joined.String() != "\tprintln(\"[needle] in alpha\")" {
+		t.Errorf("highlighted line = %q", joined.String())
+	}
+
+	f.search(Request{Query: "needle", Repo: "beta"}, 1)
+	f.search(Request{Query: "needle", Hidden: []string{"alpha"}}, 1)
+	f.search(Request{Query: "needle branch:feature"}, 2) // main.go + extra.txt
+	f.search(Request{Query: "needle file:\\.txt$ repo:alpha"}, 1)
+
+	if _, err := f.svc.Search(ctx, Request{Query: "foo("}); !errors.Is(err, ErrBadQuery) {
+		t.Errorf("bad query error = %v", err)
+	}
+
+	// Same refs again: nothing to do.
+	before, _ := f.svc.State("alpha")
+	if err := f.svc.IndexRepo(ctx, "alpha", false); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := f.svc.State("alpha"); !after.IndexedAt.Equal(before.IndexedAt) {
+		t.Error("reindexed unchanged repo")
+	}
+
+	// A changed repo is reindexed in place, while the searcher has its old
+	// shard open (on Windows that file is memory-mapped).
+	f.commit("beta", "main", map[string]string{"b.txt": "now it says haystack\n"}, t0.Add(time.Hour))
+	if err := f.svc.IndexRepo(ctx, "beta", false); err != nil {
+		t.Fatalf("reindex: %v", err)
+	}
+	f.search(Request{Query: "haystack"}, 1)
+
+	f.search(Request{Query: "needle"}, 2) // beta's needle is gone
+	if err := f.svc.Drop("alpha"); err != nil {
+		t.Fatal(err)
+	}
+	f.search(Request{Query: "needle"}, 0)
+	if _, ok := f.svc.State("alpha"); ok {
+		t.Error("state survived Drop")
+	}
+}
