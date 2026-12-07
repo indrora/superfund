@@ -209,11 +209,11 @@ func TestRepoLifecycle(t *testing.T) {
 	}
 
 	fx.ok("repo", "lock", "junk")
-	if out := fx.ok("repo", "lock", "junk"); !strings.Contains(out, "already locked") {
+	if out := fx.ok("repo", "lock", "junk"); !strings.Contains(out, `locked is already "on"`) {
 		t.Fatalf("relock said %q", out)
 	}
-	if ev := fx.lastEvent("junk"); ev.Type != events.TypeRepoLock {
-		t.Fatalf("event = %s", ev.Type)
+	if ev := fx.lastEvent("junk"); ev.Type != events.TypeRepoLock || len(ev.Data) != 0 {
+		t.Fatalf("event = %s %s", ev.Type, ev.Data)
 	}
 	if out := fx.ok("repo", "list"); !strings.Contains(out, "locked") {
 		t.Fatalf("list:\n%s", out)

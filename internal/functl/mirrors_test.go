@@ -168,8 +168,10 @@ func TestMirrorCommands(t *testing.T) {
 	if meta, _ := fx.b.Repos.Get("upstream"); meta.Mirror {
 		t.Error("upstream still flagged")
 	}
-	if ev := fx.lastEvent("upstream"); ev.Type != events.TypeMirrorConvert {
-		t.Errorf("event = %s", ev.Type)
+	var cd events.ChangeData
+	if ev := fx.lastEvent("upstream"); ev.Type != events.TypeMirrorConvert || ev.Decode(&cd) != nil ||
+		cd != (events.ChangeData{Before: "https://example.com/x.git", Note: "now an ordinary repository"}) {
+		t.Errorf("event = %s %s", ev.Type, ev.Data)
 	}
 	fx.fail(1, "not a mirror", "mirror", "convert", "taken")
 
