@@ -200,6 +200,9 @@ func (m *Manager) CreateLocked(name string, opts CreateOptions) (Meta, error) {
 	if _, err := ParseVisibility(string(vis)); err != nil {
 		return Meta{}, err
 	}
+	if err := ValidateDescription(opts.Description); err != nil {
+		return Meta{}, err
+	}
 	path := m.Path(name)
 	if _, err := os.Stat(path); err == nil {
 		// A directory without metadata: Reconcile adopts these at startup,
@@ -240,6 +243,7 @@ func (m *Manager) Update(name string, fn func(*Meta) error) (Meta, error) {
 			}
 			return err
 		}
+		oldDesc := meta.Description
 		if err := fn(&meta); err != nil {
 			return err
 		}
@@ -248,6 +252,13 @@ func (m *Manager) Update(name string, fn func(*Meta) error) (Meta, error) {
 		}
 		if _, err := ParseVisibility(string(meta.Visibility)); err != nil {
 			return err
+		}
+		// Only a changed description is checked, so a bad one stored before
+		// validation existed doesn't block unrelated updates (lock, hooks).
+		if meta.Description != oldDesc {
+			if err := ValidateDescription(meta.Description); err != nil {
+				return err
+			}
 		}
 		return t.Put(store.KeyRepoMeta(name), meta, 0)
 	})

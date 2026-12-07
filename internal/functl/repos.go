@@ -1,7 +1,6 @@
 package functl
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"strings"
@@ -58,11 +57,7 @@ func flags(m repo.Meta) string {
 }
 
 func repoShow(c *call) error {
-	pos, err := c.noFlags(1, 1)
-	if err != nil {
-		return err
-	}
-	m, err := c.liveRepo(pos[0])
+	m, _, err := c.repoArgs(nil, 1, 1)
 	if err != nil {
 		return err
 	}
@@ -93,8 +88,8 @@ func repoShow(c *call) error {
 	row("name", m.Name)
 	row("description", m.Description)
 	row("visibility", string(m.Visibility))
-	row("mirror", fmt.Sprint(m.Mirror))
-	row("locked", fmt.Sprint(m.Locked))
+	row("mirror", fmtBool(&m.Mirror))
+	row("locked", fmtBool(&m.Locked))
 	row("global log", fmt.Sprintf("%v (%s)", m.ShowInGlobalLog(), fmtBool(m.GlobalLog)))
 	row("created", fmtTime(m.Created))
 	row("HEAD", headStr)
@@ -157,18 +152,14 @@ func repoCreate(c *call) error {
 }
 
 func repoRename(c *call) error {
-	pos, err := c.noFlags(2, 2)
-	if err != nil {
-		return err
-	}
-	m, err := c.liveRepo(pos[0])
+	m, pos, err := c.repoArgs(nil, 2, 2)
 	if err != nil {
 		return err
 	}
 	if m.Mirror {
 		return fmt.Errorf("%s is a mirror; mirrors are named in config.toml", m.Name)
 	}
-	newName, err := repoName(pos[1])
+	newName, err := repoName(pos[0])
 	if err != nil {
 		return err
 	}
@@ -196,55 +187,25 @@ func repoDescribe(c *call) error {
 	if err != nil {
 		return err
 	}
+	// repo.Manager refuses multi-line, control-character and overlong text.
 	text := strings.TrimSpace(strings.Join(c.args[1:], " "))
-	if strings.ContainsAny(text, "\r\n") {
-		return errors.New("description must be one line")
-	}
-	if len(text) > 500 {
-		return errors.New("description is longer than 500 characters")
-	}
-	return c.update(m.Name, events.TypeRepoSet, "description", func(m *repo.Meta) (string, string, error) {
+	return c.update(m.Name, events.TypeRepoSet, "description", nil, func(m *repo.Meta) (string, string, error) {
 		before := m.Description
 		m.Description = text
 		return before, text, nil
 	})
 }
 
-// update applies fn to a repo's metadata and records the change. fn returns
-// the before/after values for the event.
-func (c *call) update(name, typ, field string, fn func(*repo.Meta) (string, string, error)) error {
-	var before, after string
-	_, err := c.b.Repos.Update(name, func(m *repo.Meta) error {
-		var err error
-		before, after, err = fn(m)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	if before == after {
-		c.printf("%s: %s is already %q\n", name, field, after)
-		return nil
-	}
-	c.publish(typ, name, events.ChangeData{Field: field, Before: before, After: after})
-	c.printf("%s: %s %q → %q\n", name, field, before, after)
-	return nil
-}
-
 func repoVisibility(c *call) error {
-	pos, err := c.noFlags(2, 2)
+	m, pos, err := c.repoArgs(nil, 2, 2)
 	if err != nil {
 		return err
 	}
-	m, err := c.liveRepo(pos[0])
-	if err != nil {
-		return err
-	}
-	vis, err := repo.ParseVisibility(pos[1])
+	vis, err := repo.ParseVisibility(pos[0])
 	if err != nil {
 		return usagef("%v", err)
 	}
-	return c.update(m.Name, events.TypeRepoVisibility, "visibility", func(m *repo.Meta) (string, string, error) {
+	return c.update(m.Name, events.TypeRepoVisibility, "visibility", nil, func(m *repo.Meta) (string, string, error) {
 		before := string(m.Visibility)
 		m.Visibility = vis
 		return before, string(vis), nil
@@ -252,15 +213,11 @@ func repoVisibility(c *call) error {
 }
 
 func repoSetHead(c *call) error {
-	pos, err := c.noFlags(2, 2)
+	m, pos, err := c.repoArgs(nil, 2, 2)
 	if err != nil {
 		return err
 	}
-	m, err := c.liveRepo(pos[0])
-	if err != nil {
-		return err
-	}
-	branch := plumbing.NewBranchReferenceName(strings.TrimPrefix(pos[1], "refs/heads/"))
+	branch := plumbing.NewBranchReferenceName(strings.TrimPrefix(pos[0], "refs/heads/"))
 	gr, err := c.b.Repos.Open(m.Name)
 	if err != nil {
 		return err
@@ -285,27 +242,23 @@ func repoSetHead(c *call) error {
 }
 
 func repoSet(c *call) error {
-	pos, err := c.noFlags(3, 3)
+	m, pos, err := c.repoArgs(nil, 3, 3)
 	if err != nil {
 		return err
 	}
-	m, err := c.liveRepo(pos[0])
-	if err != nil {
-		return err
-	}
-	switch pos[1] {
+	switch pos[0] {
 	case "global-log":
-		v, err := onOff(pos[2])
+		v, err := onOff(pos[1])
 		if err != nil {
 			return err
 		}
-		return c.update(m.Name, events.TypeRepoSet, "global-log", func(m *repo.Meta) (string, string, error) {
+		return c.update(m.Name, events.TypeRepoSet, "global-log", nil, func(m *repo.Meta) (string, string, error) {
 			before := fmtBool(m.GlobalLog)
 			m.GlobalLog = v
 			return before, fmtBool(v), nil
 		})
 	default:
-		return usagef("unknown setting %q (known: global-log)", pos[1])
+		return usagef("unknown setting %q (known: global-log)", pos[0])
 	}
 }
 
@@ -315,11 +268,7 @@ func repoHooks(c *call) error {
 	timeout := fs.String("timeout", "", "duration, or default")
 	maxOut := fs.String("max-output", "", "size, or default")
 	reset := fs.Bool("reset", false, "remove all overrides")
-	pos, err := c.parse(fs, 1, 1)
-	if err != nil {
-		return err
-	}
-	m, err := c.liveRepo(pos[0])
+	m, _, err := c.repoArgs(fs, 1, 1)
 	if err != nil {
 		return err
 	}
@@ -358,7 +307,7 @@ func repoHooks(c *call) error {
 			}
 		}
 	}
-	return c.update(m.Name, events.TypeRepoSet, "hooks", func(m *repo.Meta) (string, string, error) {
+	return c.update(m.Name, events.TypeRepoSet, "hooks", nil, func(m *repo.Meta) (string, string, error) {
 		before := hookSummary(m.Hooks, def)
 		m.Hooks = next
 		return before, hookSummary(next, def), nil
@@ -369,43 +318,25 @@ func repoLock(c *call) error   { return setLocked(c, true) }
 func repoUnlock(c *call) error { return setLocked(c, false) }
 
 func setLocked(c *call, locked bool) error {
-	pos, err := c.noFlags(1, 1)
+	m, _, err := c.repoArgs(nil, 1, 1)
 	if err != nil {
-		return err
-	}
-	m, err := c.liveRepo(pos[0])
-	if err != nil {
-		return err
-	}
-	if m.Locked == locked {
-		c.printf("%s is already %s\n", m.Name, lockWord(locked))
-		return nil
-	}
-	if _, err := c.b.Repos.Update(m.Name, func(m *repo.Meta) error { m.Locked = locked; return nil }); err != nil {
 		return err
 	}
 	typ := events.TypeRepoUnlock
 	if locked {
 		typ = events.TypeRepoLock
 	}
-	c.publish(typ, m.Name, nil)
-	c.printf("%s is now %s\n", m.Name, lockWord(locked))
-	return nil
-}
-
-func lockWord(locked bool) string {
-	if locked {
-		return "locked"
-	}
-	return "unlocked"
+	// Lock events carry no payload; the type says it all.
+	noData := func(string, string) any { return nil }
+	return c.update(m.Name, typ, "locked", noData, func(m *repo.Meta) (string, string, error) {
+		before := fmtBool(&m.Locked)
+		m.Locked = locked
+		return before, fmtBool(&locked), nil
+	})
 }
 
 func repoDelete(c *call) error {
-	pos, err := c.noFlags(1, 1)
-	if err != nil {
-		return err
-	}
-	m, err := c.liveRepo(pos[0])
+	m, _, err := c.repoArgs(nil, 1, 1)
 	if err != nil {
 		return err
 	}

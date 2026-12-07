@@ -215,22 +215,15 @@ func mirrorDel(c *call) error {
 // mirror convert NAME: turn a mirror into an ordinary, pushable repository,
 // keeping every ref.
 func mirrorConvert(c *call) error {
-	pos, err := c.noFlags(1, 1)
-	if err != nil {
-		return err
-	}
 	ms, err := c.mirrors()
 	if err != nil {
 		return err
 	}
-	name, err := repoName(pos[0])
+	meta, _, err := c.repoArgs(nil, 1, 1)
 	if err != nil {
 		return err
 	}
-	meta, err := c.liveRepo(name)
-	if err != nil {
-		return err
-	}
+	name := meta.Name
 	upstream := ""
 	if m, ok := c.b.Config().FindMirror(name); ok {
 		upstream = m.Upstream
@@ -240,12 +233,17 @@ func mirrorConvert(c *call) error {
 	} else if !meta.Mirror {
 		return fmt.Errorf("%s is not a mirror", name)
 	}
-	if _, err := c.b.Repos.Update(name, func(m *repo.Meta) error { m.Mirror = false; return nil }); err != nil {
+	// Either config.toml or the flag said mirror, so this is always a change,
+	// even for a repo whose flag was already cleared.
+	err = c.update(name, events.TypeMirrorConvert, "mirror",
+		func(string, string) any {
+			return events.ChangeData{Before: upstream, Note: "now an ordinary repository"}
+		},
+		func(m *repo.Meta) (string, string, error) { m.Mirror = false; return "on", "off", nil })
+	if err != nil {
 		return err
 	}
 	_ = ms.Forget(name)
-	c.publish(events.TypeMirrorConvert, name, events.ChangeData{Before: upstream, Note: "now an ordinary repository"})
-	c.printf("%s is now an ordinary repository; pushes are accepted\n", name)
 	return nil
 }
 

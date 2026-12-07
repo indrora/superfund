@@ -79,7 +79,7 @@ func trashPurge(c *call) error {
 	case *expired && len(pos) == 0:
 		purged, err := c.b.Repos.PurgeExpired(c.b.Config().Repos.TrashRetention.D())
 		for _, e := range purged {
-			c.publish("admin.trash.purge", e.Name, events.ChangeData{Before: e.ID, Note: "expired"})
+			c.publish(events.TypeAdminTrashPurge, e.Name, events.ChangeData{Before: e.ID, Note: "expired"})
 			c.printf("purged %s\n", e.ID)
 		}
 		if len(purged) == 0 && err == nil {
@@ -96,7 +96,7 @@ func trashPurge(c *call) error {
 		if err := c.b.Repos.Purge(pos[0]); err != nil {
 			return err
 		}
-		c.publish("admin.trash.purge", name, events.ChangeData{Before: pos[0]})
+		c.publish(events.TypeAdminTrashPurge, name, events.ChangeData{Before: pos[0]})
 		c.printf("purged %s permanently\n", pos[0])
 		return nil
 	default:
@@ -188,12 +188,12 @@ func (c *call) printEventLong(ev events.Event) {
 	if ev.Actor.RemoteAddr != "" {
 		c.printf(" from %s", ev.Actor.RemoteAddr)
 	}
-	c.printf("  [%s]\n    %s\n", ev.ID, terminalSafe(ev.Summary()))
+	c.printf("  [%s]\n    %s\n", ev.ID, ev.Summary())
 	var d events.HookRunData
 	switch {
 	case ev.Type == events.TypeHookRun && ev.Decode(&d) == nil:
 		if d.Error != "" {
-			c.printf("    error: %s\n", terminalSafe(d.Error))
+			c.printf("    error: %s\n", d.Error)
 		}
 		out := strings.TrimRight(d.Output, "\r\n")
 		if out == "" {
@@ -201,27 +201,13 @@ func (c *call) printEventLong(ev events.Event) {
 		}
 		for line := range strings.SplitSeq(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
 			if out != "" {
-				c.printf("    | %s\n", terminalSafe(line))
+				c.printf("    | %s\n", line)
 			}
 		}
 	case len(ev.Data) > 0:
-		c.printf("    %s\n", terminalSafe(string(ev.Data)))
+		c.printf("    %s\n", string(ev.Data))
 	}
 	c.printf("\n")
-}
-
-// terminalSafe replaces control characters (escape sequences included) so
-// text a pusher controls, like hook output, can't drive the admin's terminal.
-func terminalSafe(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r == '\t' {
-			return r
-		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
-			return '?'
-		}
-		return r
-	}, s)
 }
 
 func actor(a events.Actor) string {
@@ -324,7 +310,7 @@ func configReload(c *call) error {
 	if err := c.b.Reload(); err != nil {
 		return fmt.Errorf("reload failed; the running configuration is unchanged: %w", err)
 	}
-	c.publish("admin.config.reload", "", nil)
+	c.publish(events.TypeAdminConfigReload, "", nil)
 	c.printf("configuration reloaded from %s\n", c.b.Config().Path)
 	return nil
 }
@@ -342,14 +328,14 @@ func cacheFlush(c *call) error {
 		if err := c.b.Store.DropPrefix(store.PrefixRepoCache(m.Name)...); err != nil {
 			return err
 		}
-		c.publish("admin.cache.flush", m.Name, nil)
+		c.publish(events.TypeAdminCacheFlush, m.Name, nil)
 		c.printf("flushed the cache for %s\n", m.Name)
 		return nil
 	}
 	if err := c.b.Store.DropPrefix(store.PrefixCache); err != nil {
 		return err
 	}
-	c.publish("admin.cache.flush", "", events.ChangeData{Note: "all repositories"})
+	c.publish(events.TypeAdminCacheFlush, "", events.ChangeData{Note: "all repositories"})
 	c.printf("flushed the cache for all repositories\n")
 	return nil
 }

@@ -178,6 +178,11 @@ func TestRepoLifecycle(t *testing.T) {
 		t.Fatalf("meta = %+v %v", m, err)
 	}
 	fx.fail(1, "already exists", "repo", "create", "junk")
+	fx.fail(1, "printable", "repo", "create", "evil", "--description", "hi\x1b[2Jthere")
+	if fx.b.Repos.Exists("evil") {
+		t.Fatal("repo created despite a refused description")
+	}
+	fx.fail(1, "printable", "repo", "describe", "junk", "hi\x1b[2Jthere")
 	fx.fail(1, "configured mirror", "repo", "create", "upstream")
 
 	fx.ok("repo", "describe", "junk", "a", "longer", "--description-like", "text")
@@ -204,11 +209,11 @@ func TestRepoLifecycle(t *testing.T) {
 	}
 
 	fx.ok("repo", "lock", "junk")
-	if out := fx.ok("repo", "lock", "junk"); !strings.Contains(out, "already locked") {
+	if out := fx.ok("repo", "lock", "junk"); !strings.Contains(out, `locked is already "on"`) {
 		t.Fatalf("relock said %q", out)
 	}
-	if ev := fx.lastEvent("junk"); ev.Type != events.TypeRepoLock {
-		t.Fatalf("event = %s", ev.Type)
+	if ev := fx.lastEvent("junk"); ev.Type != events.TypeRepoLock || len(ev.Data) != 0 {
+		t.Fatalf("event = %s %s", ev.Type, ev.Data)
 	}
 	if out := fx.ok("repo", "list"); !strings.Contains(out, "locked") {
 		t.Fatalf("list:\n%s", out)

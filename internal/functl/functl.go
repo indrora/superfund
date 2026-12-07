@@ -16,6 +16,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"charm.land/log/v2"
 	"github.com/indrora/superfund/internal/config"
@@ -125,6 +126,10 @@ func New(b Backend) *Functl {
 
 // Run executes one functl command line (without the leading "functl").
 func (f *Functl) Run(ctx context.Context, id githost.Identity, args []string, stdout, stderr io.Writer) int {
+	// Everything functl prints goes through terminalSafe, so no command can
+	// forget to defuse the outside text it shows (ref names, descriptions,
+	// key comments, mirror and hook errors).
+	stdout, stderr = safeWriter{stdout}, safeWriter{stderr}
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		f.help(stdout, args)
 		return 0
@@ -187,6 +192,35 @@ func (f *Functl) help(w io.Writer, args []string) {
 
 // --- helpers ------------------------------------------------------------
 
+// safeWriter passes text through terminalSafe on its way to the admin's
+// terminal. fmt.Fprintf writes once per call and tabwriter writes whole
+// cells, so a multi-byte character is never split across Writes.
+type safeWriter struct{ w io.Writer }
+
+func (s safeWriter) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(s.w, terminalSafe(string(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// terminalSafe replaces control characters other than newline and tab with
+// '?', so text a pusher or upstream controls can't send escape sequences to
+// the admin's terminal: ESC and the C1 controls start them, CR overwrites
+// lines, bidi controls disguise text. Bytes that aren't valid UTF-8 (a raw
+// 0x9b is CSI to some terminals) come out as U+FFFD.
+func terminalSafe(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
 func (c *call) printf(format string, args ...any) { fmt.Fprintf(c.out, format, args...) }
 
 // table returns a tabwriter on the output; call Flush when done.
@@ -221,6 +255,33 @@ func (c *call) noFlags(minPos, maxPos int) ([]string, error) {
 	return c.parse(flag.NewFlagSet(c.cmd.path, flag.ContinueOnError), minPos, maxPos)
 }
 
+// update applies fn to a repo's metadata and, if the value fn reports
+// changed, records an event of type typ and says what changed. The event's
+// payload is ChangeData{field, before, after}, or what data returns if it
+// isn't nil.
+func (c *call) update(name, typ, field string, data func(before, after string) any, fn func(*repo.Meta) (before, after string, err error)) error {
+	var before, after string
+	_, err := c.b.Repos.Update(name, func(m *repo.Meta) error {
+		var err error
+		before, after, err = fn(m)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if before == after {
+		c.printf("%s: %s is already %q\n", name, field, after)
+		return nil
+	}
+	var payload any = events.ChangeData{Field: field, Before: before, After: after}
+	if data != nil {
+		payload = data(before, after)
+	}
+	c.publish(typ, name, payload)
+	c.printf("%s: %s %q → %q\n", name, field, before, after)
+	return nil
+}
+
 // publish records an event attributed to the admin running functl. A failure
 // to record is reported but doesn't undo the change that already happened.
 func (c *call) publish(typ, repoName string, data any) {
@@ -244,6 +305,21 @@ func (c *call) liveRepo(s string) (repo.Meta, error) {
 		return repo.Meta{}, err
 	}
 	return c.b.Repos.Get(n)
+}
+
+// repoArgs is parse for commands whose first positional argument names a
+// live repo: it returns that repo and the positionals after it. minPos and
+// maxPos count the name; fs may be nil for commands without flags.
+func (c *call) repoArgs(fs *flag.FlagSet, minPos, maxPos int) (repo.Meta, []string, error) {
+	if fs == nil {
+		fs = flag.NewFlagSet(c.cmd.path, flag.ContinueOnError)
+	}
+	pos, err := c.parse(fs, max(minPos, 1), maxPos)
+	if err != nil {
+		return repo.Meta{}, nil, err
+	}
+	m, err := c.liveRepo(pos[0])
+	return m, pos[1:], err
 }
 
 // notMirrorName refuses names that config.toml reserves for mirrors.

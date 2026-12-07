@@ -41,6 +41,11 @@ const (
 	// TypeAdminPrefix covers functl actions not listed above ("admin.reindex",
 	// "admin.gc", ...).
 	TypeAdminPrefix = "admin."
+
+	TypeAdminTrashPurge   = TypeAdminPrefix + "trash.purge" // functl, or automatic expiry
+	TypeAdminReindex      = TypeAdminPrefix + "reindex"
+	TypeAdminConfigReload = TypeAdminPrefix + "config.reload"
+	TypeAdminCacheFlush   = TypeAdminPrefix + "cache.flush"
 )
 
 // globalTypes are written to the global log regardless of the repo's

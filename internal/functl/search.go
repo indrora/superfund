@@ -31,14 +31,14 @@ func reindex(c *call) error {
 		if err := c.b.Search.Reindex(m.Name); err != nil {
 			return err
 		}
-		c.publish("admin.reindex", m.Name, nil)
+		c.publish(events.TypeAdminReindex, m.Name, nil)
 		c.printf("queued %s for reindexing\n", m.Name)
 		return nil
 	}
 	if err := c.b.Search.Reindex(""); err != nil {
 		return err
 	}
-	c.publish("admin.reindex", "", events.ChangeData{Note: "all repositories"})
+	c.publish(events.TypeAdminReindex, "", events.ChangeData{Note: "all repositories"})
 	c.printf("queued every repository for reindexing\n")
 	return nil
 }
