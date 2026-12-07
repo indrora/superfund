@@ -1,0 +1,297 @@
+package functl
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"io"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"charm.land/log/v2"
+	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/githost"
+	"github.com/indrora/superfund/internal/keys"
+	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/store"
+	"golang.org/x/crypto/ssh"
+)
+
+type fixture struct {
+	t         *testing.T
+	f         *Functl
+	b         Backend
+	admin     githost.Identity
+	reloads   int
+	reloadErr error
+}
+
+func keyLine(t *testing.T, comment string) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, _ := ssh.NewPublicKey(pub)
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp))) + " " + comment
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	logger := log.New(io.Discard)
+	st, err := store.Open("", logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	repos, err := repo.NewManager(filepath.Join(dir, "data"), st, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kf, err := keys.OpenFile(filepath.Join(dir, "keys"), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evlog := events.NewLog(st, 0, func(string) bool { return true })
+	// App startup creates repos for configured mirrors; do the same.
+	if _, err := repos.Create("upstream", repo.CreateOptions{Mirror: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	adminLine := keyLine(t, "root")
+	adminKey, _ := keys.ParseLine(adminLine)
+	admins := keys.NewSet([]keys.Key{adminKey})
+
+	cfg := config.Default()
+	cfg.Path = filepath.Join(dir, "config.toml")
+	cfg.Repos.Mirror = []config.MirrorConfig{{Name: "upstream", Upstream: "https://example.com/x.git"}}
+
+	fx := &fixture{t: t, admin: githost.Identity{Key: adminKey, Admin: true, RemoteAddr: "192.0.2.1:5000"}}
+	fx.b = Backend{
+		Repos:   repos,
+		Keys:    kf,
+		Admins:  func() *keys.Set { return admins },
+		Events:  evlog,
+		Bus:     events.NewBus(evlog, logger),
+		Store:   st,
+		Config:  func() *config.Config { return cfg },
+		Reload:  func() error { fx.reloads++; return fx.reloadErr },
+		Started: time.Now().Add(-time.Hour),
+		Log:     logger,
+	}
+	fx.f = New(fx.b)
+	return fx
+}
+
+// run runs a functl command line and returns stdout, stderr and the exit code.
+func (fx *fixture) run(args ...string) (string, string, int) {
+	fx.t.Helper()
+	var out, errb strings.Builder
+	code := fx.f.Run(context.Background(), fx.admin, args, &out, &errb)
+	return out.String(), errb.String(), code
+}
+
+func (fx *fixture) ok(args ...string) string {
+	fx.t.Helper()
+	out, errs, code := fx.run(args...)
+	if code != 0 {
+		fx.t.Fatalf("functl %s: exit %d\n%s%s", strings.Join(args, " "), code, out, errs)
+	}
+	return out
+}
+
+func (fx *fixture) fail(code int, want string, args ...string) {
+	fx.t.Helper()
+	out, errs, got := fx.run(args...)
+	if got != code || !strings.Contains(errs, want) {
+		fx.t.Fatalf("functl %s: exit %d, stderr %q (stdout %q); want exit %d containing %q",
+			strings.Join(args, " "), got, errs, out, code, want)
+	}
+}
+
+func (fx *fixture) lastEvent(repoName string) events.Event {
+	fx.t.Helper()
+	evs, _, err := fx.b.Events.List(events.Query{Repo: repoName, Limit: 1})
+	if err != nil || len(evs) == 0 {
+		fx.t.Fatalf("no events for %q: %v", repoName, err)
+	}
+	return evs[0]
+}
+
+func TestHelpAndUsage(t *testing.T) {
+	fx := newFixture(t)
+	if out := fx.ok("help"); !strings.Contains(out, "functl repo create") || !strings.Contains(out, "functl key add") {
+		t.Fatalf("help:\n%s", out)
+	}
+	if out := fx.ok("help", "trash"); strings.Contains(out, "repo create") || !strings.Contains(out, "trash purge") {
+		t.Fatalf("help trash:\n%s", out)
+	}
+	fx.fail(2, "unknown command", "frobnicate")
+	fx.fail(2, "usage: functl repo lock <name>", "repo", "lock")
+	fx.fail(2, "flag provided but not defined", "repo", "list", "--bogus")
+}
+
+func TestKeys(t *testing.T) {
+	fx := newFixture(t)
+	line := keyLine(t, "bob@laptop")
+	out := fx.ok(append([]string{"key", "add"}, strings.Fields(line)...)...) // unquoted, as ssh splits it
+	if !strings.Contains(out, "bob@laptop") {
+		t.Fatalf("add said %q", out)
+	}
+	k, _ := keys.ParseLine(line)
+	if !fx.b.Keys.Set().Has(k.Fingerprint) {
+		t.Fatal("key not in keyfile")
+	}
+	if ev := fx.lastEvent(""); ev.Type != events.TypeKeyAdd || ev.Actor.Name != "root" || ev.Actor.RemoteAddr == "" {
+		t.Fatalf("event = %+v", ev)
+	}
+	fx.fail(1, "already present", append([]string{"key", "add"}, strings.Fields(line)...)...)
+	fx.fail(1, "already an admin key", "key", "add", fx.admin.Key.AuthorizedLine())
+	fx.fail(1, "not a valid public key", "key", "add", "ssh-ed25519", "nope")
+
+	list := fx.ok("key", "list")
+	if !strings.Contains(list, "admin") || !strings.Contains(list, k.Fingerprint) {
+		t.Fatalf("list:\n%s", list)
+	}
+
+	fx.fail(1, "admin key", "key", "del", fx.admin.Key.Fingerprint)
+	fx.ok("key", "del", strings.TrimPrefix(k.Fingerprint, "SHA256:")) // prefix is optional
+	if fx.b.Keys.Set().Has(k.Fingerprint) {
+		t.Fatal("key not removed")
+	}
+	if ev := fx.lastEvent(""); ev.Type != events.TypeKeyDel {
+		t.Fatalf("event = %s", ev.Type)
+	}
+	fx.fail(1, "not found", "key", "del", k.Fingerprint)
+}
+
+func TestRepoLifecycle(t *testing.T) {
+	fx := newFixture(t)
+	fx.ok("repo", "create", "Junk", "--description", "first", "--unlisted")
+	m, err := fx.b.Repos.Get("junk")
+	if err != nil || m.Visibility != repo.Unlisted || m.Description != "first" {
+		t.Fatalf("meta = %+v %v", m, err)
+	}
+	fx.fail(1, "already exists", "repo", "create", "junk")
+	fx.fail(1, "configured mirror", "repo", "create", "upstream")
+
+	fx.ok("repo", "describe", "junk", "a", "longer", "--description-like", "text")
+	if m, _ := fx.b.Repos.Get("junk"); m.Description != "a longer --description-like text" {
+		t.Fatalf("description = %q", m.Description)
+	}
+	fx.ok("repo", "visibility", "junk", "public")
+	fx.fail(2, "visibility must be", "repo", "visibility", "junk", "secret")
+	fx.ok("repo", "set", "junk", "global-log", "off")
+	if m, _ := fx.b.Repos.Get("junk"); m.ShowInGlobalLog() {
+		t.Fatal("global-log off not applied")
+	}
+	fx.ok("repo", "hooks", "junk", "--enabled", "on", "--timeout", "5m", "--max-output", "4MiB")
+	m, _ = fx.b.Repos.Get("junk")
+	if m.Hooks.Enabled == nil || !*m.Hooks.Enabled || m.Hooks.Timeout.D() != 5*time.Minute || int64(*m.Hooks.MaxOutput) != 4<<20 {
+		t.Fatalf("hooks = %+v", m.Hooks)
+	}
+	if out := fx.ok("repo", "hooks", "junk"); !strings.Contains(out, "overridden") {
+		t.Fatalf("hooks show: %q", out)
+	}
+	fx.ok("repo", "hooks", "junk", "--reset")
+	if m, _ := fx.b.Repos.Get("junk"); m.Hooks != (repo.HookOverrides{}) {
+		t.Fatalf("reset left %+v", m.Hooks)
+	}
+
+	fx.ok("repo", "lock", "junk")
+	if out := fx.ok("repo", "lock", "junk"); !strings.Contains(out, "already locked") {
+		t.Fatalf("relock said %q", out)
+	}
+	if ev := fx.lastEvent("junk"); ev.Type != events.TypeRepoLock {
+		t.Fatalf("event = %s", ev.Type)
+	}
+	if out := fx.ok("repo", "list"); !strings.Contains(out, "locked") {
+		t.Fatalf("list:\n%s", out)
+	}
+	fx.ok("repo", "unlock", "junk")
+
+	fx.fail(1, "no branch", "repo", "set-head", "junk", "dev")
+	if out := fx.ok("repo", "show", "junk"); !strings.Contains(out, "HEAD") || !strings.Contains(out, "main") {
+		t.Fatalf("show:\n%s", out)
+	}
+
+	before, _, _ := fx.b.Events.List(events.Query{Repo: "junk", Limit: 1000})
+	fx.ok("repo", "rename", "junk", "treasure")
+	after, _, _ := fx.b.Events.List(events.Query{Repo: "treasure", Limit: 1000})
+	if len(after) != len(before)+1 || after[0].Type != events.TypeRepoRename {
+		t.Fatalf("events before %d after %d (latest %s)", len(before), len(after), after[0].Type)
+	}
+	fx.fail(1, "configured mirror", "repo", "rename", "treasure", "upstream")
+	fx.fail(1, "mirror", "repo", "delete", "upstream")
+
+	out := fx.ok("repo", "delete", "treasure")
+	if !strings.Contains(out, "trash restore") {
+		t.Fatalf("delete said %q", out)
+	}
+	trash, _ := fx.b.Repos.Trash()
+	if len(trash) != 1 {
+		t.Fatalf("trash = %+v", trash)
+	}
+	id := trash[0].ID
+	if out := fx.ok("repo", "list", "--all"); !strings.Contains(out, id) {
+		t.Fatalf("list --all lacks trash:\n%s", out)
+	}
+	fx.ok("trash", "restore", id, "Recovered")
+	if _, err := fx.b.Repos.Get("recovered"); err != nil {
+		t.Fatal(err)
+	}
+	fx.ok("repo", "delete", "recovered")
+	trash, _ = fx.b.Repos.Trash()
+	fx.fail(2, "not both", "trash", "purge", trash[0].ID, "--expired")
+	fx.ok("trash", "purge", trash[0].ID)
+	if out := fx.ok("trash", "list"); !strings.Contains(out, "empty") {
+		t.Fatalf("trash list: %q", out)
+	}
+	if out := fx.ok("trash", "purge", "--expired"); !strings.Contains(out, "nothing") {
+		t.Fatalf("purge --expired: %q", out)
+	}
+}
+
+func TestLogStatusReloadCache(t *testing.T) {
+	fx := newFixture(t)
+	for _, n := range []string{"a", "b", "c"} {
+		fx.ok("repo", "create", n)
+	}
+	out := fx.ok("log", "-n", "2")
+	if !strings.Contains(out, "more: functl log --before") || strings.Count(out, "repo.create") != 2 {
+		t.Fatalf("log:\n%s", out)
+	}
+	if out := fx.ok("log", "b", "--type", "repo."); !strings.Contains(out, "created by functl") || !strings.Contains(out, "192.0.2.1") {
+		t.Fatalf("log b:\n%s", out)
+	}
+	if out := fx.ok("log", "--since", "1h", "--type", "push"); !strings.Contains(out, "no events") {
+		t.Fatalf("log push: %q", out)
+	}
+	fx.fail(2, "bad --since", "log", "--since", "soon")
+
+	if out := fx.ok("status"); !strings.Contains(out, "3 public, 0 unlisted, 1 mirrors") || !strings.Contains(out, "uptime") {
+		t.Fatalf("status:\n%s", out)
+	}
+
+	fx.ok("config", "reload")
+	fx.reloadErr = errors.New("bad toml")
+	fx.fail(1, "running configuration is unchanged", "config", "reload")
+	if fx.reloads != 2 {
+		t.Fatalf("reloads = %d", fx.reloads)
+	}
+
+	if err := fx.b.Store.Put([]byte("cache/c/a/x"), 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	fx.ok("cache", "flush", "a")
+	var v int
+	if err := fx.b.Store.Get([]byte("cache/c/a/x"), &v); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cache not flushed: %v", err)
+	}
+	fx.ok("cache", "flush")
+}

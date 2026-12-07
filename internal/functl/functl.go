@@ -1,0 +1,274 @@
+// Package functl is Superfund's admin command line, run over SSH as
+// `ssh git@host functl ...` (DESIGN.md §15). Only admin keys reach it; sshd
+// checks that before calling Run.
+//
+// Output is plain text meant for people; exit status is 0 on success, 1 on
+// failure and 2 on a usage error. Every command that changes something
+// records an event attributed to the admin who ran it.
+package functl
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"charm.land/log/v2"
+	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/githost"
+	"github.com/indrora/superfund/internal/keys"
+	"github.com/indrora/superfund/internal/names"
+	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/store"
+)
+
+// Backend is everything functl acts on. The func fields return current
+// values, so reloads are seen.
+type Backend struct {
+	Repos   *repo.Manager
+	Keys    *keys.File
+	Admins  func() *keys.Set
+	Events  *events.Log
+	Bus     *events.Bus
+	Store   *store.Store
+	Config  func() *config.Config
+	Reload  func() error
+	Started time.Time
+	Log     *log.Logger
+}
+
+// Functl runs admin commands.
+type Functl struct {
+	b    Backend
+	cmds []*command
+}
+
+type command struct {
+	path  string // "repo create"
+	args  string // usage after the path
+	help  string
+	run   func(c *call) error
+	group string
+}
+
+// call is one invocation.
+type call struct {
+	ctx  context.Context
+	id   githost.Identity
+	cmd  *command
+	args []string
+	out  io.Writer
+	b    *Backend
+}
+
+// usageError makes Run print the command's usage and exit 2.
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+func usagef(format string, args ...any) error { return usageError{fmt.Sprintf(format, args...)} }
+
+// New builds functl over b.
+func New(b Backend) *Functl {
+	if b.Log == nil {
+		b.Log = log.Default()
+	}
+	f := &Functl{b: b}
+	f.cmds = []*command{
+		{group: "Keys", path: "key list", help: "list admin and push keys", run: keyList},
+		{group: "Keys", path: "key add", args: "<authorized_keys line>", help: "allow a key to push", run: keyAdd},
+		{group: "Keys", path: "key del", args: "<SHA256:fingerprint>", help: "remove a key from the keyfile", run: keyDel},
+
+		{group: "Repositories", path: "repo list", args: "[--all]", help: "list repositories (--all adds the trash)", run: repoList},
+		{group: "Repositories", path: "repo show", args: "<name>", help: "show one repository's settings", run: repoShow},
+		{group: "Repositories", path: "repo create", args: "<name> [--description text] [--unlisted]", help: "create an empty repository", run: repoCreate},
+		{group: "Repositories", path: "repo rename", args: "<old> <new>", help: "rename a repository (its event log moves too)", run: repoRename},
+		{group: "Repositories", path: "repo describe", args: "<name> <text...>", help: "set the description (no text clears it)", run: repoDescribe},
+		{group: "Repositories", path: "repo visibility", args: "<name> public|unlisted", help: "list or hide a repository", run: repoVisibility},
+		{group: "Repositories", path: "repo set-head", args: "<name> <branch>", help: "change the default branch", run: repoSetHead},
+		{group: "Repositories", path: "repo set", args: "<name> global-log on|off|default", help: "show or hide its events in the global log", run: repoSet},
+		{group: "Repositories", path: "repo hooks", args: "<name> [--enabled on|off|default] [--timeout 5m] [--max-output 4MiB] [--reset]", help: "show or override hook settings", run: repoHooks},
+		{group: "Repositories", path: "repo lock", args: "<name>", help: "refuse pushes from non-admins", run: repoLock},
+		{group: "Repositories", path: "repo unlock", args: "<name>", help: "allow pushes again", run: repoUnlock},
+		{group: "Repositories", path: "repo delete", args: "<name>", help: "move a repository to the trash", run: repoDelete},
+
+		{group: "Trash", path: "trash list", help: "list deleted repositories", run: trashList},
+		{group: "Trash", path: "trash restore", args: "<id> [newname]", help: "bring a deleted repository back", run: trashRestore},
+		{group: "Trash", path: "trash purge", args: "<id> | --expired", help: "delete permanently", run: trashPurge},
+
+		{group: "Operations", path: "log", args: "[repo] [--since 24h] [--type push] [-n 50] [--before ID]", help: "show the event log, newest first", run: logCmd},
+		{group: "Operations", path: "status", help: "show server status", run: status},
+		{group: "Operations", path: "config reload", help: "reload config.toml and the keyfile", run: configReload},
+		{group: "Operations", path: "cache flush", args: "[repo]", help: "drop cached data (safe; it is rebuilt)", run: cacheFlush},
+		{group: "Operations", path: "help", args: "[command]", help: "show this help", run: nil},
+	}
+	return f
+}
+
+// Run executes one functl command line (without the leading "functl").
+func (f *Functl) Run(ctx context.Context, id githost.Identity, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		f.help(stdout, args)
+		return 0
+	}
+	cmd, rest := f.find(args)
+	if cmd == nil {
+		fmt.Fprintf(stderr, "ERROR: unknown command %q; try `functl help`\n", strings.Join(args, " "))
+		return 2
+	}
+	c := &call{ctx: ctx, id: id, cmd: cmd, args: rest, out: stdout, b: &f.b}
+	err := cmd.run(c)
+	var ue usageError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &ue):
+		fmt.Fprintf(stderr, "ERROR: %s\nusage: functl %s %s\n", ue.msg, cmd.path, cmd.args)
+		return 2
+	default:
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+}
+
+// find matches the longest command path at the start of args.
+func (f *Functl) find(args []string) (*command, []string) {
+	for n := min(2, len(args)); n >= 1; n-- {
+		p := strings.Join(args[:n], " ")
+		for _, c := range f.cmds {
+			if c.path == p && c.run != nil {
+				return c, args[n:]
+			}
+		}
+	}
+	return nil, nil
+}
+
+func (f *Functl) help(w io.Writer, args []string) {
+	topic := ""
+	if len(args) > 1 {
+		topic = strings.Join(args[1:], " ")
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	group := ""
+	for _, c := range f.cmds {
+		if topic != "" && !strings.HasPrefix(c.path, topic) {
+			continue
+		}
+		if c.group != group {
+			if group != "" {
+				fmt.Fprintln(tw)
+			}
+			fmt.Fprintf(tw, "%s:\n", c.group)
+			group = c.group
+		}
+		fmt.Fprintf(tw, "  functl %s %s\t%s\n", c.path, c.args, c.help)
+	}
+	_ = tw.Flush()
+}
+
+// --- helpers ------------------------------------------------------------
+
+func (c *call) printf(format string, args ...any) { fmt.Fprintf(c.out, format, args...) }
+
+// table returns a tabwriter on the output; call Flush when done.
+func (c *call) table() *tabwriter.Writer { return tabwriter.NewWriter(c.out, 0, 0, 2, ' ', 0) }
+
+// parse parses flags that may appear anywhere among the positional
+// arguments, and checks the positional count is within [minPos, maxPos]
+// (maxPos < 0 means unlimited).
+func (c *call) parse(fs *flag.FlagSet, minPos, maxPos int) ([]string, error) {
+	fs.SetOutput(io.Discard)
+	args := c.args
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, usagef("%v", err)
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			break
+		}
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+	if len(pos) < minPos || (maxPos >= 0 && len(pos) > maxPos) {
+		return nil, usagef("wrong number of arguments")
+	}
+	return pos, nil
+}
+
+// noFlags is parse for commands without flags.
+func (c *call) noFlags(minPos, maxPos int) ([]string, error) {
+	return c.parse(flag.NewFlagSet(c.cmd.path, flag.ContinueOnError), minPos, maxPos)
+}
+
+// publish records an event attributed to the admin running functl. A failure
+// to record is reported but doesn't undo the change that already happened.
+func (c *call) publish(typ, repoName string, data any) {
+	ev, err := events.New(typ, repoName, c.id.Actor(), data)
+	if err == nil {
+		_, err = c.b.Bus.Publish(ev)
+	}
+	if err != nil {
+		c.b.Log.Error("functl event not recorded", "type", typ, "repo", repoName, "err", err)
+		c.printf("warning: the change was made but its event was not recorded: %v\n", err)
+	}
+}
+
+// repoName normalizes a repo name argument.
+func repoName(s string) (string, error) { return names.Normalize(s) }
+
+// liveRepo normalizes s and checks the repo exists.
+func (c *call) liveRepo(s string) (repo.Meta, error) {
+	n, err := repoName(s)
+	if err != nil {
+		return repo.Meta{}, err
+	}
+	return c.b.Repos.Get(n)
+}
+
+// notMirrorName refuses names that config.toml reserves for mirrors.
+func (c *call) notMirrorName(name string) error {
+	if c.b.Config().IsMirror(name) {
+		return fmt.Errorf("%q is a configured mirror; change it in config.toml (functl mirror commands arrive in M6)", name)
+	}
+	return nil
+}
+
+// onOff parses on/off/default into a tri-state.
+func onOff(s string) (*bool, error) {
+	switch strings.ToLower(s) {
+	case "on", "true", "yes":
+		v := true
+		return &v, nil
+	case "off", "false", "no":
+		v := false
+		return &v, nil
+	case "default":
+		return nil, nil
+	}
+	return nil, usagef("want on, off or default, not %q", s)
+}
+
+func fmtTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format("2006-01-02 15:04Z")
+}
+
+func fmtBool(b *bool) string {
+	if b == nil {
+		return "default"
+	}
+	if *b {
+		return "on"
+	}
+	return "off"
+}
