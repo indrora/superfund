@@ -20,8 +20,8 @@ import (
 
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
-	"github.com/indrora/superfund/internal/gitutil"
 	"github.com/indrora/superfund/internal/gitproto"
+	"github.com/indrora/superfund/internal/gitutil"
 )
 
 // Staging namespace for fetched refs (§11.2 step 3). Visible refs are never
@@ -54,21 +54,25 @@ type syncer struct {
 	st    storer.Storer
 	m     config.MirrorConfig
 	state *State
+	save  func(*State) error // may be nil
 	now   time.Time
 	res   events.MirrorSyncData
 }
 
 // Sync fetches the upstream into staging and applies it to the visible refs
 // following §11.2. The caller holds the repo's lock and owns state, which
-// Sync updates (Preserved). auth may be nil.
-func Sync(ctx context.Context, r *git.Repository, m config.MirrorConfig, auth transport.AuthMethod, state *State, now time.Time) (events.MirrorSyncData, error) {
+// Sync updates (Preserved). Sync calls save, if not nil, whenever Preserved
+// changes, before the ref itself changes, so that a crash mid-sync can't
+// leave a preserved ref that the saved state doesn't know about. auth may
+// be nil.
+func Sync(ctx context.Context, r *git.Repository, m config.MirrorConfig, auth transport.AuthMethod, state *State, save func(*State) error, now time.Time) (events.MirrorSyncData, error) {
 	if r == nil || state == nil {
 		return events.MirrorSyncData{}, errors.New("mirror: nil repository or state")
 	}
 	if state.Preserved == nil {
 		state.Preserved = map[string]bool{}
 	}
-	s := &syncer{r: r, st: r.Storer, m: m, state: state, now: now.UTC()}
+	s := &syncer{r: r, st: r.Storer, m: m, state: state, save: save, now: now.UTC()}
 	url, err := config.UpstreamURL(m.Upstream)
 	if err != nil {
 		return s.res, err
@@ -118,11 +122,11 @@ func Sync(ctx context.Context, r *git.Repository, m config.MirrorConfig, auth tr
 		return s.res, errors.New("upstream has no branches or tags; leaving the mirror as it is")
 	}
 
-	changedBranches, err := s.applyBranches(ctx, upHeads)
+	changedBranches, err := s.apply(ctx, "refs/heads/", upHeads)
 	if err != nil {
 		return s.res, err
 	}
-	if err := s.applyTags(upTags); err != nil {
+	if _, err := s.apply(ctx, "refs/tags/", upTags); err != nil {
 		return s.res, err
 	}
 	if m.Timestamp {
@@ -196,13 +200,34 @@ func (s *syncer) freeName(base string, h plumbing.Hash) string {
 	}
 }
 
+// record marks name as one of our preserved refs, or not, and saves the
+// state. Callers record before they touch the ref: if we crash in between,
+// the state names a ref that doesn't exist (harmless), never the reverse,
+// which would make our ref look like an upstream one deleted upstream.
+func (s *syncer) record(name string, preserved bool) error {
+	if preserved {
+		s.state.Preserved[name] = true
+	} else {
+		delete(s.state.Preserved, name)
+	}
+	if s.save == nil {
+		return nil
+	}
+	if err := s.save(s.state); err != nil {
+		return fmt.Errorf("save mirror state: %w", err)
+	}
+	return nil
+}
+
 // preserve keeps h under a new name built from base and records it.
 func (s *syncer) preserve(base string, h plumbing.Hash) (string, error) {
 	name := s.freeName(base, h)
+	if err := s.record(name, true); err != nil {
+		return "", err
+	}
 	if err := s.set(name, h); err != nil {
 		return "", err
 	}
-	s.state.Preserved[name] = true
 	return name, nil
 }
 
@@ -222,124 +247,86 @@ func (s *syncer) visible(prefix string) (map[string]plumbing.Hash, error) {
 }
 
 // takeOver frees name for an upstream ref when a preserved ref of ours has
-// it: the local one moves to <name>-local-<sha7> (§11.2 "Collisions").
+// it: the local one is copied to <name>-local-<sha7> (§11.2 "Collisions")
+// and the name stops being ours. The caller then overwrites the ref.
 func (s *syncer) takeOver(name string) error {
 	if !s.state.Preserved[name] {
 		return nil
 	}
-	h, ok := s.get(name)
-	if !ok {
-		delete(s.state.Preserved, name)
-		return nil
+	if h, ok := s.get(name); ok {
+		if _, err := s.preserve(name+"-local-"+h.String()[:7], h); err != nil {
+			return err
+		}
 	}
-	if _, err := s.preserve(name+"-local-"+h.String()[:7], h); err != nil {
-		return err
-	}
-	delete(s.state.Preserved, name)
-	return s.st.RemoveReference(plumbing.ReferenceName(name))
+	return s.record(name, false)
 }
 
-// applyBranches applies upstream branches and returns the names whose tip
-// changed.
-func (s *syncer) applyBranches(ctx context.Context, up map[string]plumbing.Hash) ([]string, error) {
-	local, err := s.visible("refs/heads/")
+// apply brings the visible refs under prefix ("refs/heads/" or
+// "refs/tags/") in line with upstream's and returns the names whose tip
+// changed. New refs are created. A branch that fast-forwards is updated;
+// any other change first keeps the old tip as <name>-rewritten-<ts>
+// (branches) or <name>-moved-<ts> (tags). Refs gone upstream are renamed
+// to <name>-deleted-<ts>.
+func (s *syncer) apply(ctx context.Context, prefix string, up map[string]plumbing.Hash) ([]string, error) {
+	local, err := s.visible(prefix)
 	if err != nil {
 		return nil, err
 	}
+	branches := prefix == "refs/heads/"
+	label, moved := "", "-rewritten-" // label prefixes names in the result
+	if !branches {
+		label, moved = "tag ", "-moved-"
+	}
 	stamp := s.now.Format(stampLayout)
 	var changed []string
-	for _, b := range sortedKeys(up) {
-		newH := up[b]
-		full := "refs/heads/" + b
-		oldH, exists := local[b]
+	for _, n := range sortedKeys(up) {
+		newH, full := up[n], prefix+n
+		oldH, exists := local[n]
 		switch {
 		case exists && oldH == newH:
 			continue
-		case exists:
-			ff, known := gitproto.IsAncestor(ctx, s.st, oldH, newH)
-			if !ff || !known {
-				kept, err := s.preserve(full+"-rewritten-"+stamp, oldH)
-				if err != nil {
-					return nil, err
-				}
-				s.res.Rewritten = append(s.res.Rewritten, b+" → "+short(kept))
-			} else {
-				s.res.Updated = append(s.res.Updated, b)
-			}
-		default:
+		case !exists:
 			if err := s.takeOver(full); err != nil {
 				return nil, err
 			}
-			s.res.Added = append(s.res.Added, b)
+			s.res.Added = append(s.res.Added, label+n)
+		case branches && s.fastForward(ctx, oldH, newH):
+			s.res.Updated = append(s.res.Updated, n)
+		default:
+			kept, err := s.preserve(full+moved+stamp, oldH)
+			if err != nil {
+				return nil, err
+			}
+			s.res.Rewritten = append(s.res.Rewritten, label+n+" → "+short(kept))
 		}
 		if err := s.set(full, newH); err != nil {
 			return nil, err
 		}
-		changed = append(changed, b)
+		changed = append(changed, n)
 	}
-	for _, b := range sortedKeys(local) {
-		if _, ok := up[b]; ok {
+	for _, n := range sortedKeys(local) {
+		if _, ok := up[n]; ok {
 			continue
 		}
-		full := "refs/heads/" + b
-		kept, err := s.preserve(full+"-deleted-"+stamp, local[b])
+		full := prefix + n
+		kept, err := s.preserve(full+"-deleted-"+stamp, local[n])
 		if err != nil {
 			return nil, err
 		}
 		if err := s.st.RemoveReference(plumbing.ReferenceName(full)); err != nil {
 			return nil, err
 		}
-		s.res.Deleted = append(s.res.Deleted, b+" → "+short(kept))
+		s.res.Deleted = append(s.res.Deleted, label+n+" → "+short(kept))
 	}
 	return changed, nil
 }
 
-// applyTags applies upstream tags: new ones are created, moved ones keep
-// their old target as <t>-moved-<ts>, deleted ones become <t>-deleted-<ts>.
-func (s *syncer) applyTags(up map[string]plumbing.Hash) error {
-	local, err := s.visible("refs/tags/")
-	if err != nil {
-		return err
-	}
-	stamp := s.now.Format(stampLayout)
-	for _, t := range sortedKeys(up) {
-		newH := up[t]
-		full := "refs/tags/" + t
-		oldH, exists := local[t]
-		switch {
-		case exists && oldH == newH:
-			continue
-		case exists:
-			kept, err := s.preserve(full+"-moved-"+stamp, oldH)
-			if err != nil {
-				return err
-			}
-			s.res.Rewritten = append(s.res.Rewritten, "tag "+t+" → "+short(kept))
-		default:
-			if err := s.takeOver(full); err != nil {
-				return err
-			}
-			s.res.Added = append(s.res.Added, "tag "+t)
-		}
-		if err := s.set(full, newH); err != nil {
-			return err
-		}
-	}
-	for _, t := range sortedKeys(local) {
-		if _, ok := up[t]; ok {
-			continue
-		}
-		full := "refs/tags/" + t
-		kept, err := s.preserve(full+"-deleted-"+stamp, local[t])
-		if err != nil {
-			return err
-		}
-		if err := s.st.RemoveReference(plumbing.ReferenceName(full)); err != nil {
-			return err
-		}
-		s.res.Deleted = append(s.res.Deleted, "tag "+t+" → "+short(kept))
-	}
-	return nil
+// fastForward reports whether newH is known to descend from oldH. When
+// that can't be told, the update is treated as a rewrite, which keeps the
+// old tip.
+func (s *syncer) fastForward(ctx context.Context, oldH, newH plumbing.Hash) bool {
+	ff, known := gitproto.IsAncestor(ctx, s.st, oldH, newH)
+	return ff && known
 }
 
 // timestamps creates refs/heads/<b>-<tip committer date> for each

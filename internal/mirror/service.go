@@ -46,6 +46,11 @@ type Service struct {
 
 	mu      sync.Mutex
 	running map[string]bool
+	// next is when each mirror is due again according to its last attempt
+	// in this process. It backs up the stored state: if that can't be read
+	// or saved, the mirror would look never-synced and be picked on every
+	// tick, ahead of every other mirror.
+	next map[string]time.Time
 }
 
 // New makes the service. Call Run to start scheduling.
@@ -56,7 +61,7 @@ func New(opts Options) (*Service, error) {
 	if opts.Log == nil {
 		opts.Log = log.Default()
 	}
-	return &Service{opts: opts, log: opts.Log, running: map[string]bool{}}, nil
+	return &Service{opts: opts, log: opts.Log, running: map[string]bool{}, next: map[string]time.Time{}}, nil
 }
 
 // Run schedules syncs until ctx ends. The mirror list and cadences are read
@@ -89,13 +94,18 @@ func (s *Service) nextDue(now time.Time) string {
 	for i := range cfg.Repos.Mirror {
 		name := cfg.Repos.Mirror[i].Name
 		s.mu.Lock()
-		busy := s.running[name]
+		busy, tried := s.running[name], s.next[name]
 		s.mu.Unlock()
 		if busy {
 			continue
 		}
+		// An unreadable state reads as zero; sync reports and replaces it,
+		// and tried keeps it from being picked again before its cadence.
 		st, _ := s.State(name)
 		due := st.NextSync // zero (never synced) is the most overdue of all
+		if tried.After(due) {
+			due = tried
+		}
 		if due.After(now) {
 			continue
 		}
@@ -163,13 +173,21 @@ func (s *Service) sync(ctx context.Context, name string, actor events.Actor) (ev
 	start := time.Now()
 	st, err := s.State(name)
 	if err != nil {
-		return events.MirrorSyncData{}, err
+		// Refusing to sync would leave the mirror stale for good. Syncing
+		// with fresh state is safe: history lives in the repo, not in the
+		// state. The cost is that refs we preserved earlier no longer look
+		// like ours, so they are preserved once more as "-deleted-" refs.
+		s.log.Error("mirror: state unreadable; syncing with fresh state", "mirror", name, "err", err)
+		st = State{}
 	}
 	res, err := s.syncLocked(ctx, name, m, &st, start)
 	res.Duration = time.Since(start).Round(time.Millisecond).String()
 
 	st.LastAttempt = start.UTC()
 	st.NextSync = start.Add(withJitter(cfg.MirrorCadence(&m).D())).UTC()
+	s.mu.Lock()
+	s.next[name] = st.NextSync
+	s.mu.Unlock()
 	if err != nil {
 		st.LastError = err.Error()
 		res.Error = err.Error()
@@ -212,7 +230,8 @@ func (s *Service) syncLocked(ctx context.Context, name string, m config.MirrorCo
 	}
 	ctx, cancel := context.WithTimeout(ctx, syncTimeout)
 	defer cancel()
-	return Sync(ctx, r, m, auth, st, now)
+	save := func(st *State) error { return s.opts.Store.Put(store.KeyMirrorState(name), st, 0) }
+	return Sync(ctx, r, m, auth, st, save, now)
 }
 
 func (s *Service) publish(name string, actor events.Actor, res events.MirrorSyncData) {
@@ -258,5 +277,8 @@ func (s *Service) List() []Status {
 
 // Forget drops a mirror's state (after mirror del / convert).
 func (s *Service) Forget(name string) error {
+	s.mu.Lock()
+	delete(s.next, name)
+	s.mu.Unlock()
 	return s.opts.Store.Delete(store.KeyMirrorState(name))
 }
