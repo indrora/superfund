@@ -51,6 +51,13 @@ func TestParseDuration(t *testing.T) {
 			t.Errorf("ParseDuration(%q): want error", in)
 		}
 	}
+	// Day counts and sums that don't fit in a time.Duration must be refused,
+	// not wrapped around into some other value.
+	for _, in := range []string{"9999999999d", "2000000000d", "300000d", "200000d", "106751d24h"} {
+		if d, err := ParseDuration(in); err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Errorf("ParseDuration(%q) = %v, %v; want a too-large error", in, d.D(), err)
+		}
+	}
 	if s := Duration(48 * time.Hour).String(); s != "2d" {
 		t.Errorf("String = %q", s)
 	}
