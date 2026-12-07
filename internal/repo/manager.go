@@ -155,6 +155,21 @@ func (m *Manager) Open(name string) (*git.Repository, error) {
 	return r, nil
 }
 
+// OpenRead opens a live repo for one read-only job (a web request, an index
+// build) with gitutil.OpenSnapshot: much faster for walking history, but it
+// doesn't see objects written after the open, and close must be called.
+// Writers (pushes, mirror syncs) use Open.
+func (m *Manager) OpenRead(name string) (r *git.Repository, close func() error, err error) {
+	if !m.Exists(name) {
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotFound, name)
+	}
+	r, close, err = gitutil.OpenSnapshot(m.Path(name))
+	if err != nil {
+		return nil, nil, fmt.Errorf("repo %s: %w", name, err)
+	}
+	return r, close, nil
+}
+
 // CreateOptions are the initial settings for a new repo.
 type CreateOptions struct {
 	Description string
