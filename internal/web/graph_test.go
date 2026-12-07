@@ -4,9 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
-	"sort"
-	"strconv"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
@@ -54,89 +52,136 @@ func dag(t *testing.T, parents [][]int, sameTime ...bool) (*git.Repository, []pl
 	return r, hashes
 }
 
-// ends returns the x positions where a row's lines touch its top and its
-// bottom edge.
-func ends(row graphRow) (top, bottom []int) {
-	for _, l := range row.Lines {
-		nums := strings.FieldsFunc(l.D, func(r rune) bool { return !(r >= '0' && r <= '9' || r == '-') })
-		v := make([]int, len(nums))
-		for i, n := range nums {
-			v[i], _ = strconv.Atoi(n)
-		}
-		x1, y1 := v[0], v[1]
-		var x2, y2 int
-		if strings.Contains(l.D, "V") { // "M x y V y2"
-			x2, y2 = x1, v[2]
-		} else {
-			x2, y2 = v[len(v)-2], v[len(v)-1]
-		}
-		if y1 == -1 {
-			top = append(top, x1)
-		}
-		if y2 == graphRowH+1 {
-			bottom = append(bottom, x2)
-		}
-	}
-	return uniq(top), uniq(bottom)
-}
-
-func uniq(xs []int) []int {
-	sort.Ints(xs)
+func lanesOf(segs ...[]graphSeg) []int {
 	var out []int
-	for i, x := range xs {
-		if i == 0 || x != xs[i-1] {
-			out = append(out, x)
+	for _, s := range segs {
+		for _, sg := range s {
+			out = append(out, sg.Lane)
 		}
 	}
+	slices.Sort(out)
 	return out
 }
 
-// checkContinuity: every line leaving a row's bottom must enter the next
-// row's top at the same x, and vice versa; nothing leaves the last row.
-func checkContinuity(t *testing.T, rows []graphRow) {
+// checkGraph checks the invariants every layout must keep, fresh or
+// extended: rows join up (a row's bottom lanes are the next row's top
+// lanes), no lane carries two lines into a row or out of a node, nothing enters the first
+// row, a complete history leaves nothing open below the last row, every
+// commit appears once, and following each line from a commit down its lane
+// leads to one of its parents, with every parent below reached exactly once.
+func checkGraph(t *testing.T, commits []*object.Commit, cells []graphCell, complete bool) {
 	t.Helper()
-	for i := 0; i+1 < len(rows); i++ {
-		_, b := ends(rows[i])
-		tp, _ := ends(rows[i+1])
-		if fmt.Sprint(b) != fmt.Sprint(tp) {
-			t.Fatalf("rows %d→%d (%s→%s): bottom %v, next top %v", i, i+1,
-				rows[i].Commit.Message, rows[i+1].Commit.Message, b, tp)
+	if len(commits) != len(cells) {
+		t.Fatalf("%d commits, %d cells", len(commits), len(cells))
+	}
+	pos := map[plumbing.Hash]int{}
+	for i, c := range commits {
+		if _, dup := pos[c.Hash]; dup {
+			t.Fatalf("row %d: commit %s listed twice", i, c.Hash)
+		}
+		pos[c.Hash] = i
+	}
+	for i, c := range cells {
+		// A line from the node may merge into a lane passing by at the
+		// bottom edge (both lead to the same parent, as in git's graph);
+		// otherwise a lane carries one line.
+		top, out := lanesOf(c.In, c.Pass), lanesOf(c.Out)
+		bottom := slices.Compact(lanesOf(c.Out, c.Pass))
+		if len(slices.Compact(slices.Clone(top))) != len(top) || len(slices.Compact(slices.Clone(out))) != len(out) {
+			t.Fatalf("row %d (%s): a lane carries two lines: %+v", i, commits[i].Message, c)
+		}
+		if i == 0 && len(top) > 0 {
+			t.Fatalf("first row has lines from above at %v", top)
+		}
+		if i+1 < len(cells) {
+			if next := lanesOf(cells[i+1].In, cells[i+1].Pass); !slices.Equal(bottom, next) {
+				t.Fatalf("rows %d→%d (%s→%s): bottom %v, next top %v", i, i+1,
+					commits[i].Message, commits[i+1].Message, bottom, next)
+			}
+		} else if complete && len(bottom) > 0 {
+			t.Fatalf("last row leaves lanes open at %v", bottom)
 		}
 	}
-	if len(rows) > 0 {
-		if _, b := ends(rows[len(rows)-1]); len(b) > 0 {
-			t.Fatalf("last row leaves lanes open at %v", b)
+	has := func(segs []graphSeg, l int) bool {
+		return slices.ContainsFunc(segs, func(s graphSeg) bool { return s.Lane == l })
+	}
+	for i, c := range cells {
+		reached := map[plumbing.Hash]int{}
+		for _, o := range c.Out {
+			end := -1
+			for x := i + 1; x < len(cells) && end < 0; x++ {
+				switch {
+				case has(cells[x].In, o.Lane):
+					end = x
+				case !has(cells[x].Pass, o.Lane):
+					t.Fatalf("row %d: lane %d breaks off at row %d", i, o.Lane, x)
+				}
+			}
+			if end < 0 {
+				if complete {
+					t.Fatalf("row %d: lane %d never ends", i, o.Lane)
+				}
+				continue
+			}
+			if !slices.Contains(commits[i].ParentHashes, commits[end].Hash) {
+				t.Fatalf("row %d (%s): line in lane %d ends at %s, not a parent", i, commits[i].Message, o.Lane, commits[end].Message)
+			}
+			reached[commits[end].Hash]++
+		}
+		for _, p := range commits[i].ParentHashes {
+			j, ok := pos[p]
+			switch {
+			case ok && j > i && reached[p] != 1:
+				t.Fatalf("row %d (%s): parent %s reached %d times", i, commits[i].Message, commits[j].Message, reached[p])
+			case ok && j < i && !c.Stub:
+				t.Fatalf("row %d: parent above but no stub", i)
+			}
 		}
 	}
-	if len(rows) > 0 {
-		if tp, _ := ends(rows[0]); len(tp) > 0 {
-			t.Fatalf("first row has lines from above at %v", tp)
-		}
+}
+
+func layout(t *testing.T, r *git.Repository, tips []plumbing.Hash, depth int) *graphLayout {
+	t.Helper()
+	l, err := layoutGraph(context.Background(), r.Storer, tips, depth)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return l
 }
 
 func TestGraphMergeAndFork(t *testing.T) {
 	// 0 ← 1 ← 3(merge 1,2)
 	//   ↖ 2 ↙
 	r, h := dag(t, [][]int{{}, {0}, {0}, {1, 2}})
-	rows, more, err := graphPage(context.Background(), r, []plumbing.Hash{h[3]}, 0, 50, nil)
-	if err != nil || more {
-		t.Fatal(err, more)
+	l := layout(t, r, []plumbing.Hash{h[3]}, 50)
+	if !l.Complete || len(l.Cells) != 4 || l.Commits[0].Hash != h[3] || l.Commits[3].Hash != h[0] {
+		t.Fatalf("layout: %+v", l)
 	}
-	if len(rows) != 4 || rows[0].Commit.Hash != h[3] || rows[3].Commit.Hash != h[0] {
-		t.Fatalf("order: %v", rows)
+	want := []string{"0.0m o0.0 o1.1", "1.1 i1.1 o1.1 p0.0", "0.0 i0.0 o1.1 p1.1", "1.1 i1.1"}
+	for i, c := range l.Cells {
+		if got := c.encode(); got != want[i] {
+			t.Errorf("row %d = %q, want %q", i, got, want[i])
+		}
 	}
-	if !rows[0].Merge || rows[1].Merge {
-		t.Error("merge flag")
+	checkGraph(t, l.Commits, l.Cells, true)
+}
+
+func TestGraphCellEncoding(t *testing.T) {
+	c := graphCell{Lane: 1, Color: 2, Merge: true, Stub: true,
+		In: []graphSeg{{1, 2}}, Out: []graphSeg{{1, 2}, {12, 5}}, Pass: []graphSeg{{0, 0}}}
+	s := c.encode()
+	if s != "1.2ms i1.2 o1.2 o12.5 p0.0" {
+		t.Fatalf("encode = %q", s)
 	}
-	if rows[0].Width != 2*graphLaneW {
-		t.Errorf("merge row width = %d", rows[0].Width)
+	back, err := parseCell(s)
+	if err != nil || fmt.Sprint(back) != fmt.Sprint(c) {
+		t.Fatalf("round trip: %+v, %v", back, err)
 	}
-	// The root collapses back to a single lane.
-	if _, b := ends(rows[2]); len(b) != 1 {
-		t.Errorf("lanes before the root: %v", b)
+	for _, bad := range []string{"", "x", "1", "1.8", "-1.0", "1.0 q1.0", "1.0 i", "1.0 i1", "99999.0", "1.0 o1.0.1"} {
+		if _, err := parseCell(bad); err == nil {
+			t.Errorf("parseCell(%q) accepted", bad)
+		}
 	}
-	checkContinuity(t, rows)
 }
 
 func TestGraphRandomDAG(t *testing.T) {
@@ -152,7 +197,7 @@ func TestGraphRandomDAG(t *testing.T) {
 				}
 			}
 			if rng.IntN(15) == 0 { // an octopus
-				if p := rng.IntN(i); p != parents[i][0] {
+				if p := rng.IntN(i); !slices.Contains(parents[i], p) {
 					parents[i] = append(parents[i], p)
 				}
 			}
@@ -171,19 +216,16 @@ func TestGraphRandomDAG(t *testing.T) {
 				tips = append(tips, h[i])
 			}
 		}
-		rows, _, err := graphPage(context.Background(), r, tips, 0, 1000, nil)
-		if err != nil {
-			t.Fatal(err)
+		l := layout(t, r, tips, 1000)
+		if len(l.Cells) != n || !l.Complete {
+			t.Fatalf("trial %d: %d rows for %d commits", trial, len(l.Cells), n)
 		}
-		if len(rows) != n {
-			t.Fatalf("trial %d: %d rows for %d commits", trial, len(rows), n)
-		}
-		checkContinuity(t, rows)
+		checkGraph(t, l.Commits, l.Cells, true)
 		// Children always come before their parents, even with equal
 		// timestamps.
 		pos := map[plumbing.Hash]int{}
-		for i, row := range rows {
-			pos[row.Commit.Hash] = i
+		for i, c := range l.Commits {
+			pos[c.Hash] = i
 		}
 		for i, ps := range parents {
 			for _, p := range ps {
@@ -194,12 +236,12 @@ func TestGraphRandomDAG(t *testing.T) {
 		}
 
 		// Paging gives the same rows as one long page.
-		p2, more, _ := graphPage(context.Background(), r, tips, 20, 20, nil)
+		p2, more, _ := graphPageDirect(context.Background(), r.Storer, tips, 20, 20)
 		if !more || len(p2) != 20 {
 			t.Fatalf("page 2: %d rows, more=%v", len(p2), more)
 		}
 		for i := range p2 {
-			if p2[i].Commit.Hash != rows[20+i].Commit.Hash || fmt.Sprint(p2[i].Lines) != fmt.Sprint(rows[20+i].Lines) {
+			if p2[i].Commit.Hash != l.Commits[20+i].Hash || p2[i].G != l.Cells[20+i].encode() {
 				t.Fatalf("trial %d: paged row %d differs", trial, i)
 			}
 		}
@@ -219,43 +261,40 @@ func TestRefLabels(t *testing.T) {
 
 // TestGraphSyntheticHistories lays out generated histories (branches nested
 // 2 to 6 deep, merged, rebased or abandoned; internal/gitutil/gittest) and
-// checks the graph is continuous, lists children before parents, and pages
-// to exactly the rows of one long page.
+// checks the graph's invariants, that children come before parents, and
+// that pages are exactly the rows of one long layout.
 func TestGraphSyntheticHistories(t *testing.T) {
 	for depth := 2; depth <= 6; depth++ {
 		t.Run(fmt.Sprintf("depth%d", depth), func(t *testing.T) {
 			dag := gittest.Build(t, memory.NewStorage(), gittest.Options{Seed: uint64(depth) * 104729, MainLen: 60 / depth, MaxDepth: depth, BranchPct: 35, SameTime: depth%2 == 0})
-			all, more, err := graphPage(context.Background(), dag.Repo, dag.Tips, 0, 100_000, nil)
-			if err != nil || more {
-				t.Fatalf("graphPage: more=%v err=%v", more, err)
+			all := layout(t, dag.Repo, dag.Tips, 100_000)
+			if !all.Complete || len(all.Cells) < 100 {
+				t.Fatalf("%d commits, complete=%v", len(all.Cells), all.Complete)
 			}
-			if len(all) < 100 {
-				t.Fatalf("only %d commits", len(all))
-			}
-			t.Logf("%d commits", len(all))
-			checkContinuity(t, all)
+			t.Logf("%d commits", len(all.Cells))
+			checkGraph(t, all.Commits, all.Cells, true)
 			pos := map[plumbing.Hash]int{}
-			for i, row := range all {
-				pos[row.Commit.Hash] = i
+			for i, c := range all.Commits {
+				pos[c.Hash] = i
 			}
-			for _, row := range all {
-				for _, p := range row.Commit.ParentHashes {
-					if pos[p] <= pos[row.Commit.Hash] {
-						t.Fatalf("parent %s listed before child %s", p, row.Commit.Hash)
+			for _, c := range all.Commits {
+				for _, p := range c.ParentHashes {
+					if pos[p] <= pos[c.Hash] {
+						t.Fatalf("parent %s listed before child %s", p, c.Hash)
 					}
 				}
 			}
-			for skip := 0; skip < len(all); skip += commitsPerPage {
-				page, more, err := graphPage(context.Background(), dag.Repo, dag.Tips, skip, commitsPerPage, nil)
+			for skip := 0; skip < len(all.Cells); skip += commitsPerPage {
+				page, more, err := graphPageDirect(context.Background(), dag.Repo.Storer, dag.Tips, skip, commitsPerPage)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if wantMore := skip+commitsPerPage < len(all); more != wantMore {
+				if wantMore := skip+commitsPerPage < len(all.Cells); more != wantMore {
 					t.Fatalf("page at %d: more=%v", skip, more)
 				}
 				for i := range page {
-					if page[i].Commit.Hash != all[skip+i].Commit.Hash || fmt.Sprint(page[i].Lines) != fmt.Sprint(all[skip+i].Lines) {
-						t.Fatalf("page at %d, row %d differs from the long page", skip, i)
+					if page[i].Commit.Hash != all.Commits[skip+i].Hash || page[i].G != all.Cells[skip+i].encode() {
+						t.Fatalf("page at %d, row %d differs from the long layout", skip, i)
 					}
 				}
 			}

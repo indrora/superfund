@@ -295,13 +295,23 @@ func TestPages(t *testing.T) {
 
 	t.Run("graph", func(t *testing.T) {
 		_, body := f.get(t, "/repo/demo/commits")
-		expect(t, body, `<svg width=`, `<circle class="g0"`, `class="reflabel head"`, ">main</a>", "All branches")
+		// Two commits on one line: the tip, then the root it leads to.
+		expect(t, body, `<sf-graph data-g="0.0 o0.0">`, `<sf-graph data-g="0.0 i0.0">`, `id="gf-cin"`,
+			`class="reflabel head"`, ">main</a>", "All branches")
 		reject(t, body, "style=") // the CSP forbids inline styles
+		if n := strings.Count(body, "<svg"); n != 1 {
+			t.Errorf("%d <svg> elements; want only the shared fragments", n)
+		}
+		// The first view built the index; the second is served from it and
+		// must be the same page.
+		if _, again := f.get(t, "/repo/demo/commits"); again != body {
+			t.Error("cached graph page differs from the first one")
+		}
 		_, all := f.get(t, "/repo/demo/commits?all=1")
-		expect(t, all, "<svg", "Selected ref only", "Initial commit")
+		expect(t, all, "<sf-graph", "Selected ref only", "Initial commit")
 		// History of a path is a plain list.
 		_, hist := f.get(t, "/repo/demo/commits/docs")
-		reject(t, hist, "<svg", "All branches")
+		reject(t, hist, "<sf-graph", "<svg", "All branches")
 	})
 
 	t.Run("commit", func(t *testing.T) {
