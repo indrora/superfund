@@ -1,0 +1,149 @@
+package store
+
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"charm.land/log/v2"
+	"github.com/dgraph-io/badger/v4"
+)
+
+func open(t *testing.T, dir string) *Store {
+	t.Helper()
+	s, err := Open(dir, log.New(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+type rec struct {
+	A string
+	B int
+}
+
+func TestGetPutDelete(t *testing.T) {
+	s := open(t, "")
+	defer s.Close()
+
+	var r rec
+	if err := s.Get([]byte("x"), &r); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+	if err := s.Put([]byte("x"), rec{"a", 1}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Get([]byte("x"), &r); err != nil || r != (rec{"a", 1}) {
+		t.Fatalf("got %+v %v", r, err)
+	}
+	if err := s.Delete([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Get([]byte("x"), &r); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after delete: %v", err)
+	}
+}
+
+func TestScan(t *testing.T) {
+	s := open(t, "")
+	defer s.Close()
+	for _, k := range []string{"p/a", "p/b", "p/c", "pz", "q/a"} {
+		if err := s.Put([]byte(k), k, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	collect := func(o ScanOptions) string {
+		var out []string
+		if err := s.Scan([]byte("p/"), o, func(k, _ []byte) error {
+			out = append(out, string(k))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := collect(ScanOptions{}); got != "p/a,p/b,p/c" {
+		t.Errorf("forward = %s", got)
+	}
+	if got := collect(ScanOptions{Reverse: true}); got != "p/c,p/b,p/a" {
+		t.Errorf("reverse = %s", got)
+	}
+	if got := collect(ScanOptions{Reverse: true, Limit: 2}); got != "p/c,p/b" {
+		t.Errorf("limit = %s", got)
+	}
+	if got := collect(ScanOptions{Reverse: true, Start: []byte("p/c")}); got != "p/b,p/a" {
+		t.Errorf("reverse from = %s", got)
+	}
+	if got := collect(ScanOptions{Start: []byte("p/a")}); got != "p/b,p/c" {
+		t.Errorf("forward from = %s", got)
+	}
+}
+
+func TestIncrAndDropPrefix(t *testing.T) {
+	s := open(t, "")
+	defer s.Close()
+	for i := uint64(1); i <= 3; i++ {
+		n, err := s.Incr(KeyRefGen("r"))
+		if err != nil || n != i {
+			t.Fatalf("incr = %d %v", n, err)
+		}
+	}
+	if err := s.Put([]byte("cache/c/r/x"), 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropPrefix(PrefixRepoCache("r")...); err != nil {
+		t.Fatal(err)
+	}
+	var v int
+	if err := s.Get([]byte("cache/c/r/x"), &v); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after drop: %v", err)
+	}
+	if n, _ := s.Counter(KeyRefGen("r")); n != 3 {
+		t.Fatalf("counter = %d", n)
+	}
+}
+
+func TestTTL(t *testing.T) {
+	s := open(t, "")
+	defer s.Close()
+	if err := s.Put([]byte("t"), 1, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	var v int
+	if err := s.Get([]byte("t"), &v); err != nil {
+		t.Fatal(err)
+	}
+	// Badger TTLs have one-second resolution.
+	time.Sleep(2100 * time.Millisecond)
+	if err := s.Get([]byte("t"), &v); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after ttl: %v", err)
+	}
+}
+
+func TestSchemaVersion(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir)
+	// Pretend a newer binary wrote this database.
+	if err := s.db.Update(func(txn *badger.Txn) error {
+		return txn.Set(KeySchemaVersion, binary.BigEndian.AppendUint32(nil, SchemaVersion+1))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := Open(dir, log.New(io.Discard)); err == nil {
+		s.Close()
+		t.Fatal("opening a newer schema should fail")
+	}
+}
+
+func TestKeyspacePrefixesDontOverlap(t *testing.T) {
+	if strings.HasPrefix(string(KeyRepoEvent("foobar", "1")), string(PrefixRepoEvents("foo"))) {
+		t.Fatal("repo event prefix for foo matches foobar")
+	}
+}

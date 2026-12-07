@@ -1,7 +1,6 @@
 package keys
 
 import (
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -155,9 +154,7 @@ func TestWatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := f.Watch(ctx); err != nil {
+	if err := f.Watch(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	_, l1 := genKey(t, "one")
