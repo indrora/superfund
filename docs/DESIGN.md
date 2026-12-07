@@ -213,7 +213,8 @@ hooks user/group that cannot be applied on Unix (§9.4). Reject secrets written 
 
 **Reload:** SIGHUP on Unix and `functl config reload` everywhere. These reload hot: admin
 keys, mirrors (add/remove/cadence), hook defaults, log retention, search settings. Listener
-addresses and TLS need a restart, and a reload that changes them logs a warning.
+addresses, TLS, `repos.root` and `repos.keyfile` need a restart, and a reload that changes them
+logs a warning and keeps the old values.
 
 ### 4.1 `functl` editing `config.toml`
 
@@ -264,7 +265,7 @@ All values are JSON unless noted. Keys are `/`-separated byte strings.
 | Prefix | Purpose | Lifetime |
 |---|---|---|
 | `schema/version` | migration guard | permanent |
-| `meta/repo/<name>` | `{visibility, locked, description, created, head, mirror, global_log, hooks:{enabled,timeout,max_output}}` | permanent |
+| `meta/repo/<name>` | `{visibility, locked, description, created, mirror, global_log, hooks:{enabled,timeout,max_output}}` (HEAD lives in the git repo itself, not here) | permanent |
 | `ev/r/<name>/<ulid>` | per-repo event | `log.retention` TTL |
 | `ev/g/<ulid>` | global event (§11) | `log.retention` TTL |
 | `mirror/<name>/state` | last sync time/result, upstream tips seen, last timestamp ref per branch | permanent |
@@ -544,7 +545,8 @@ config, clears `meta.mirror`, and keeps all refs. From then on it is pushable.
 | `mirror.add` / `mirror.del` / `mirror.convert` | global + repo | actor, upstream (credentials stripped) |
 | `mirror.sync` | repo | result counts, error |
 | `hook.run` / `hook.skipped` | repo | ref, sha, exit, duration, timed_out, output (truncated) |
-| `admin.*` | global | `functl` invocations not covered above (reindex, gc, cache flush, config reload, trash purge) |
+| `repo.restore` | repo + global | actor, trash id |
+| `admin.*` | global | `functl` invocations not covered above (reindex, gc, cache flush, config reload, trash purge), plus automatic trash expiry (`admin.trash.purge`, system actor) |
 
 ### 12.2 Per-repo vs global
 
