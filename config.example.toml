@@ -1,0 +1,60 @@
+# Superfund example configuration. See docs/DESIGN.md §4 for every option.
+# Relative paths resolve against this file's directory, except host_key,
+# which resolves against repos.root.
+
+[server]
+name = "Super fun git server"
+# These keys can always push (except to mirrors) and can run functl.
+admin_keys = [
+    # "ssh-ed25519 AAAA... alice@laptop",
+]
+
+[server.ssh]
+host = "127.0.0.1"
+port = 2323
+user = "git"
+host_key = "host_ed25519"                    # generated on first run
+# public_url = "ssh://git@my.superfund.site:2323"
+
+[server.http]
+host = "127.0.0.1"
+port = 8080
+# public_url = "https://my.superfund.site"
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+# tls_cert = "/etc/superfund/cert.pem"
+# tls_key  = "/etc/superfund/key.pem"
+# autocert_domains = ["my.superfund.site"]
+
+[server.hooks]
+# Anyone who can push can run code through .superfund/post-push. Think first.
+run_hooks = false
+user = "nobody"
+group = "nobody"
+timeout = "60s"
+max_output = "1MiB"
+workers = 2
+
+[repos]
+keyfile = "my_keys"
+root = "my_repos"
+mirror_cadence = "1d"
+trash_retention = "7d"
+
+[log]
+retention = "90d"
+web_show_remote_addr = true
+
+[search]
+max_refs_per_repo = 64
+debounce = "30s"
+workers = 1
+
+[cache]
+archive_max = "2GiB"
+
+# [[repos.mirror]]
+# name = "mymirroredrepo"
+# upstream = "git+https://github.com/some/none"
+# cadence = "2h"
+# timestamp = true
+# timestamp_branch = ["main"]
