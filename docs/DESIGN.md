@@ -791,6 +791,25 @@ Gin's router may not accept `:name` and `:name.git` / `:name.bundle` as siblings
 - Downloads are exempt from the 30 s page deadline. A repo's archives are deleted when it
   is renamed or deleted. `cache.archive_max = 0` disables caching (built every time).
 
+### 14.4 Commit graph
+
+- The Commits page draws history as a graph, like `git log --graph`, with branch and tag
+  labels on their commits. "All branches" (`?all=1`) starts from every branch and tag tip.
+  History of a path (`/commits/<path>`) stays a plain list, because path filtering removes
+  the parentage the graph would draw.
+- **Order** is git's `--date-order`. The server collects the page plus 500 commits, newest
+  first by committer time, then topo-sorts them (Kahn's algorithm, newest first among the
+  ready commits). Children always come before parents, even with equal timestamps or clock
+  skew inside that window.
+- **Lanes** are assigned from the first commit, even on later pages, so lines join up
+  across pages. A parent that another lane is already waiting for joins that lane at once.
+  Freed lanes are reused, and lanes keep their colour.
+- Each row is a small inline SVG (34px, matching the CSS row height). Colours come from
+  classes `.g0`–`.g7`, so there's no JavaScript and the CSP needs no inline styles. Merge
+  commits get a hollow node. Very wide graphs are clipped at 30rem.
+- Cost is the walk itself: page *p* reads about `50p + 500` commits, which the existing
+  `maxCommitsSkip` limit bounds.
+
 ---
 
 ## 15. `functl`
