@@ -20,8 +20,8 @@ import (
 
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
-	"github.com/indrora/superfund/internal/gitutil"
 	"github.com/indrora/superfund/internal/gitproto"
+	"github.com/indrora/superfund/internal/gitutil"
 )
 
 // Staging namespace for fetched refs (§11.2 step 3). Visible refs are never
@@ -54,21 +54,25 @@ type syncer struct {
 	st    storer.Storer
 	m     config.MirrorConfig
 	state *State
+	save  func(*State) error // may be nil
 	now   time.Time
 	res   events.MirrorSyncData
 }
 
 // Sync fetches the upstream into staging and applies it to the visible refs
 // following §11.2. The caller holds the repo's lock and owns state, which
-// Sync updates (Preserved). auth may be nil.
-func Sync(ctx context.Context, r *git.Repository, m config.MirrorConfig, auth transport.AuthMethod, state *State, now time.Time) (events.MirrorSyncData, error) {
+// Sync updates (Preserved). Sync calls save, if not nil, whenever Preserved
+// changes, before the ref itself changes, so that a crash mid-sync can't
+// leave a preserved ref that the saved state doesn't know about. auth may
+// be nil.
+func Sync(ctx context.Context, r *git.Repository, m config.MirrorConfig, auth transport.AuthMethod, state *State, save func(*State) error, now time.Time) (events.MirrorSyncData, error) {
 	if r == nil || state == nil {
 		return events.MirrorSyncData{}, errors.New("mirror: nil repository or state")
 	}
 	if state.Preserved == nil {
 		state.Preserved = map[string]bool{}
 	}
-	s := &syncer{r: r, st: r.Storer, m: m, state: state, now: now.UTC()}
+	s := &syncer{r: r, st: r.Storer, m: m, state: state, save: save, now: now.UTC()}
 	url, err := config.UpstreamURL(m.Upstream)
 	if err != nil {
 		return s.res, err
@@ -196,13 +200,34 @@ func (s *syncer) freeName(base string, h plumbing.Hash) string {
 	}
 }
 
+// record marks name as one of our preserved refs, or not, and saves the
+// state. Callers record before they touch the ref: if we crash in between,
+// the state names a ref that doesn't exist (harmless), never the reverse,
+// which would make our ref look like an upstream one deleted upstream.
+func (s *syncer) record(name string, preserved bool) error {
+	if preserved {
+		s.state.Preserved[name] = true
+	} else {
+		delete(s.state.Preserved, name)
+	}
+	if s.save == nil {
+		return nil
+	}
+	if err := s.save(s.state); err != nil {
+		return fmt.Errorf("save mirror state: %w", err)
+	}
+	return nil
+}
+
 // preserve keeps h under a new name built from base and records it.
 func (s *syncer) preserve(base string, h plumbing.Hash) (string, error) {
 	name := s.freeName(base, h)
+	if err := s.record(name, true); err != nil {
+		return "", err
+	}
 	if err := s.set(name, h); err != nil {
 		return "", err
 	}
-	s.state.Preserved[name] = true
 	return name, nil
 }
 
@@ -222,21 +247,18 @@ func (s *syncer) visible(prefix string) (map[string]plumbing.Hash, error) {
 }
 
 // takeOver frees name for an upstream ref when a preserved ref of ours has
-// it: the local one moves to <name>-local-<sha7> (§11.2 "Collisions").
+// it: the local one is copied to <name>-local-<sha7> (§11.2 "Collisions")
+// and the name stops being ours. The caller then overwrites the ref.
 func (s *syncer) takeOver(name string) error {
 	if !s.state.Preserved[name] {
 		return nil
 	}
-	h, ok := s.get(name)
-	if !ok {
-		delete(s.state.Preserved, name)
-		return nil
+	if h, ok := s.get(name); ok {
+		if _, err := s.preserve(name+"-local-"+h.String()[:7], h); err != nil {
+			return err
+		}
 	}
-	if _, err := s.preserve(name+"-local-"+h.String()[:7], h); err != nil {
-		return err
-	}
-	delete(s.state.Preserved, name)
-	return s.st.RemoveReference(plumbing.ReferenceName(name))
+	return s.record(name, false)
 }
 
 // applyBranches applies upstream branches and returns the names whose tip

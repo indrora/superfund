@@ -2,7 +2,9 @@ package mirror
 
 import (
 	"context"
+	"errors"
 	"io"
+	"maps"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/storage"
 
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
@@ -137,7 +140,7 @@ func (e *env) delUp(ref string) {
 func (e *env) sync(m config.MirrorConfig) events.MirrorSyncData {
 	e.t.Helper()
 	m.Upstream = e.url
-	res, err := Sync(context.Background(), e.local, m, nil, &e.state, e.clock)
+	res, err := Sync(context.Background(), e.local, m, nil, &e.state, nil, e.clock)
 	if err != nil {
 		e.t.Fatalf("sync: %v", err)
 	}
@@ -269,7 +272,7 @@ func TestSyncNeverLosesAnything(t *testing.T) {
 func TestSyncHEADAndEmptyUpstream(t *testing.T) {
 	e := newEnv(t)
 	// Empty upstream: refuse to do anything.
-	if _, err := Sync(context.Background(), e.local, config.MirrorConfig{Upstream: e.url}, nil, &e.state, e.clock); err == nil {
+	if _, err := Sync(context.Background(), e.local, config.MirrorConfig{Upstream: e.url}, nil, &e.state, nil, e.clock); err == nil {
 		t.Fatal("sync of an empty upstream succeeded")
 	}
 
@@ -293,5 +296,67 @@ func TestWithJitter(t *testing.T) {
 	}
 	if withJitter(time.Second) != time.Minute {
 		t.Error("tiny cadence not clamped")
+	}
+}
+
+// errInjected stands in for a crash partway through a sync.
+var errInjected = errors.New("injected failure")
+
+// failingStorer fails every write of one ref.
+type failingStorer struct {
+	storage.Storer
+	fail plumbing.ReferenceName
+}
+
+func (f failingStorer) SetReference(r *plumbing.Reference) error {
+	if r.Name() == f.fail {
+		return errInjected
+	}
+	return f.Storer.SetReference(r)
+}
+
+// A sync that dies right after preserving a ref must already have saved
+// that ref as ours. Otherwise the next sync, starting from the saved state,
+// takes it for an upstream branch that was deleted and renames it.
+func TestSyncCrashKeepsPreservedRefs(t *testing.T) {
+	e := newEnv(t)
+	a := e.commit("a", plumbing.ZeroHash, e.clock)
+	b := e.commit("b", a, e.clock)
+	e.setUp("refs/heads/main", a)
+	e.setUp("refs/heads/dev", b)
+	m := config.MirrorConfig{}
+	e.sync(m)
+
+	// dev is rewritten upstream; the sync fails when it moves dev, after
+	// the old tip was preserved as dev-rewritten-<ts>.
+	e.setUp("refs/heads/dev", e.commit("d", a, e.clock))
+	saved := State{Preserved: maps.Clone(e.state.Preserved)} // the store's copy
+	save := func(st *State) error {
+		saved = State{Preserved: maps.Clone(st.Preserved)}
+		return nil
+	}
+	crashing, err := git.Open(failingStorer{Storer: e.local.Storer, fail: "refs/heads/dev"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.clock = e.clock.Add(time.Hour)
+	m.Upstream = e.url
+	if _, err := Sync(context.Background(), crashing, m, nil, &e.state, save, e.clock); !errors.Is(err, errInjected) {
+		t.Fatalf("crashing sync: %v", err)
+	}
+	kept := "refs/heads/dev-rewritten-" + e.clock.Format(stampLayout)
+	if e.refs()[kept] != b.String()[:7] {
+		t.Fatalf("%s not preserved before the crash: %v", kept, e.refs())
+	}
+
+	// Restart: the in-memory state is gone, only the saved one is left.
+	e.state = saved
+	e.clock = e.clock.Add(time.Hour)
+	res := e.sync(m)
+	if len(res.Deleted) != 0 {
+		t.Errorf("preserved ref taken for a deleted branch: %+v", res)
+	}
+	if e.refs()[kept] != b.String()[:7] {
+		t.Errorf("%s lost after restart: %v", kept, e.refs())
 	}
 }

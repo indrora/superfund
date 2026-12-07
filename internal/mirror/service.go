@@ -230,7 +230,8 @@ func (s *Service) syncLocked(ctx context.Context, name string, m config.MirrorCo
 	}
 	ctx, cancel := context.WithTimeout(ctx, syncTimeout)
 	defer cancel()
-	return Sync(ctx, r, m, auth, st, now)
+	save := func(st *State) error { return s.opts.Store.Put(store.KeyMirrorState(name), st, 0) }
+	return Sync(ctx, r, m, auth, st, save, now)
 }
 
 func (s *Service) publish(name string, actor events.Actor, res events.MirrorSyncData) {
