@@ -22,8 +22,8 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/storer"
-	"github.com/indrora/superfund/internal/kmutex"
 	"github.com/indrora/superfund/internal/gitutil"
+	"github.com/indrora/superfund/internal/kmutex"
 	"github.com/indrora/superfund/internal/names"
 	"github.com/indrora/superfund/internal/store"
 )
@@ -338,7 +338,12 @@ func (m *Manager) Rename(oldName, newName string) (Meta, error) {
 func (m *Manager) Delete(name, by string) (TrashEntry, error) {
 	unlock := m.Lock(name)
 	defer unlock()
+	return m.DeleteLocked(name, by)
+}
 
+// DeleteLocked is Delete for a caller that already holds Lock(name) (a push
+// deleting the last branch).
+func (m *Manager) DeleteLocked(name, by string) (TrashEntry, error) {
 	meta, err := m.Get(name)
 	if err != nil {
 		return TrashEntry{}, err
@@ -488,7 +493,8 @@ func (m *Manager) PurgeExpired(retention time.Duration) ([]TrashEntry, error) {
 
 // RemoveIfEmptyLocked permanently removes a repo that has no refs, for
 // rolling back an auto-create whose first push failed. It does nothing (and
-// returns false) if the repo has any ref. The caller must hold Lock(name).
+// returns false) if the repo has any ref, or if its refs can't be read: a
+// read error must never pass for "empty". The caller must hold Lock(name).
 func (m *Manager) RemoveIfEmptyLocked(name string) (bool, error) {
 	r, err := m.Open(name)
 	if err != nil {
@@ -499,23 +505,39 @@ func (m *Manager) RemoveIfEmptyLocked(name string) (bool, error) {
 		return false, err
 	}
 	hasRefs := false
-	_ = iter.ForEach(func(ref *plumbing.Reference) error {
+	err = iter.ForEach(func(ref *plumbing.Reference) error {
 		if ref.Name() != plumbing.HEAD {
 			hasRefs = true
 			return storer.ErrStop
 		}
 		return nil
 	})
+	if err != nil && !errors.Is(err, storer.ErrStop) {
+		return false, fmt.Errorf("repo %s: list refs: %w", name, err)
+	}
 	if hasRefs {
 		return false, nil
 	}
-	if err := m.st.Delete(store.KeyRepoMeta(name)); err != nil {
-		return false, err
-	}
-	if err := os.RemoveAll(m.Path(name)); err != nil {
+	// Move the directory out of the way first: if that fails (Windows keeps
+	// files open for a moment), the repo is left whole, metadata and all,
+	// rather than as a directory without metadata that blocks the name.
+	doomed := filepath.Join(m.tmpDir, "removed-"+name+"-"+strconv.FormatInt(m.now().UnixNano(), 36))
+	if err := os.Rename(m.Path(name), doomed); err != nil {
 		return false, fmt.Errorf("repo %s: remove: %w", name, err)
 	}
-	_, _ = m.BumpRefGen(name)
+	if err := m.st.Delete(store.KeyRepoMeta(name)); err != nil {
+		if rerr := os.Rename(doomed, m.Path(name)); rerr != nil {
+			m.log.Error("remove rollback failed", "repo", name, "err", rerr)
+		}
+		return false, err
+	}
+	if err := os.RemoveAll(doomed); err != nil {
+		// Harmless: tmp/ is emptied at startup.
+		m.log.Warn("could not delete removed repo; it goes at next startup", "repo", name, "err", err)
+	}
+	if _, err := m.BumpRefGen(name); err != nil {
+		m.log.Warn("could not bump refgen", "repo", name, "err", err)
+	}
 	return true, nil
 }
 

@@ -233,3 +233,43 @@ func TestReconcile(t *testing.T) {
 		t.Fatal("mirror/normal clash should fail")
 	}
 }
+
+// RemoveIfEmptyLocked removes a repo with no refs, metadata and directory
+// both, and leaves one with a ref alone.
+func TestRemoveIfEmpty(t *testing.T) {
+	m := newManager(t)
+	for _, n := range []string{"empty", "full"} {
+		if _, err := m.Create(n, CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := m.Open("full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := plumbing.NewHashReference("refs/tags/x", plumbing.NewHash("1111111111111111111111111111111111111111"))
+	if err := r.Storer.SetReference(ref); err != nil {
+		t.Fatal(err)
+	}
+
+	if removed, err := m.RemoveIfEmptyLocked("full"); err != nil || removed {
+		t.Fatalf("full: removed=%v err=%v", removed, err)
+	}
+	if _, err := m.Get("full"); err != nil {
+		t.Fatalf("full lost its metadata: %v", err)
+	}
+
+	if removed, err := m.RemoveIfEmptyLocked("empty"); err != nil || !removed {
+		t.Fatalf("empty: removed=%v err=%v", removed, err)
+	}
+	if _, err := m.Get("empty"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("empty still has metadata: %v", err)
+	}
+	if _, err := os.Stat(m.Path("empty")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("empty still has a directory: %v", err)
+	}
+	// The name is free again.
+	if _, err := m.Create("empty", CreateOptions{}); err != nil {
+		t.Errorf("recreate: %v", err)
+	}
+}
