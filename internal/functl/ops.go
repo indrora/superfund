@@ -79,7 +79,7 @@ func trashPurge(c *call) error {
 	case *expired && len(pos) == 0:
 		purged, err := c.b.Repos.PurgeExpired(c.b.Config().Repos.TrashRetention.D())
 		for _, e := range purged {
-			c.publish("admin.trash.purge", e.Name, events.ChangeData{Before: e.ID, Note: "expired"})
+			c.publish(events.TypeAdminTrashPurge, e.Name, events.ChangeData{Before: e.ID, Note: "expired"})
 			c.printf("purged %s\n", e.ID)
 		}
 		if len(purged) == 0 && err == nil {
@@ -96,7 +96,7 @@ func trashPurge(c *call) error {
 		if err := c.b.Repos.Purge(pos[0]); err != nil {
 			return err
 		}
-		c.publish("admin.trash.purge", name, events.ChangeData{Before: pos[0]})
+		c.publish(events.TypeAdminTrashPurge, name, events.ChangeData{Before: pos[0]})
 		c.printf("purged %s permanently\n", pos[0])
 		return nil
 	default:
@@ -310,7 +310,7 @@ func configReload(c *call) error {
 	if err := c.b.Reload(); err != nil {
 		return fmt.Errorf("reload failed; the running configuration is unchanged: %w", err)
 	}
-	c.publish("admin.config.reload", "", nil)
+	c.publish(events.TypeAdminConfigReload, "", nil)
 	c.printf("configuration reloaded from %s\n", c.b.Config().Path)
 	return nil
 }
@@ -328,14 +328,14 @@ func cacheFlush(c *call) error {
 		if err := c.b.Store.DropPrefix(store.PrefixRepoCache(m.Name)...); err != nil {
 			return err
 		}
-		c.publish("admin.cache.flush", m.Name, nil)
+		c.publish(events.TypeAdminCacheFlush, m.Name, nil)
 		c.printf("flushed the cache for %s\n", m.Name)
 		return nil
 	}
 	if err := c.b.Store.DropPrefix(store.PrefixCache); err != nil {
 		return err
 	}
-	c.publish("admin.cache.flush", "", events.ChangeData{Note: "all repositories"})
+	c.publish(events.TypeAdminCacheFlush, "", events.ChangeData{Note: "all repositories"})
 	c.printf("flushed the cache for all repositories\n")
 	return nil
 }

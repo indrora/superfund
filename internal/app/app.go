@@ -430,7 +430,7 @@ func (a *App) purgeLoop(ctx context.Context) {
 			a.Log.Error("trash purge failed", "err", err)
 		}
 		for _, e := range purged {
-			ev, err := events.New("admin.trash.purge", e.Name, events.SystemActor,
+			ev, err := events.New(events.TypeAdminTrashPurge, e.Name, events.SystemActor,
 				events.ChangeData{Note: "expired", Before: e.ID})
 			if err == nil {
 				_, _ = a.Bus.Publish(ev)
