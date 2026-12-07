@@ -29,6 +29,8 @@ type env struct {
 	upstream *git.Repository
 	url      string
 	local    *git.Repository
+	repos    *repo.Manager // the local side, for Service tests
+	store    *store.Store
 	state    State
 	clock    time.Time
 }
@@ -71,7 +73,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 
-	localRepos, _ := newManager()
+	localRepos, localStore := newManager()
 	if _, err := localRepos.Create("mirror", repo.CreateOptions{Mirror: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +82,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	return &env{t: t, upstream: up, url: hs.URL + "/repo/up.git", local: local,
+		repos: localRepos, store: localStore,
 		clock: time.Date(2026, 3, 4, 5, 6, 0, 0, time.UTC)}
 }
 
