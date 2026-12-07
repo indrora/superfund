@@ -140,6 +140,9 @@ type docKey struct {
 	blob plumbing.Hash
 }
 
+// buildIndex is build; tests replace it to act in the middle of a build.
+var buildIndex = build
+
 // build indexes refs of the repo at dir into indexDir as repository name.
 //
 // Each build writes shards under a fresh name (see shardPrefix) and then
@@ -261,11 +264,25 @@ func removeShards(indexDir, name, keep string) error {
 		if kept != "" && strings.HasPrefix(f, kept) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(indexDir, f)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeFile(filepath.Join(indexDir, f)); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// removeFile deletes path, retrying briefly: on Windows a shard can't be
+// deleted while the searcher is opening it to load, which it does right
+// after a build. A missing file is not an error.
+func removeFile(path string) error {
+	var err error
+	for i := range 5 {
+		if err = os.Remove(path); err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+	}
+	return err
 }
 
 // indexedRepos returns the names of repos with shards in indexDir (never

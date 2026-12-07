@@ -27,6 +27,7 @@ import (
 type fixture struct {
 	svc   *Service
 	repos *repo.Manager
+	st    *store.Store
 	t     *testing.T
 }
 
@@ -57,7 +58,7 @@ func newFixture(t *testing.T) *fixture {
 		runtime.GC()
 		time.Sleep(50 * time.Millisecond)
 	})
-	return &fixture{svc: svc, repos: repos, t: t}
+	return &fixture{svc: svc, repos: repos, st: st, t: t}
 }
 
 // commit writes files into a scratch worktree (one per repo, reused across
@@ -382,4 +383,34 @@ func TestSetHeadReindexes(t *testing.T) {
 		res, err := f.svc.Search(ctx, Request{Query: "needle"})
 		return err == nil && len(res.Files) == 1 && strings.Join(res.Files[0].Branches, ",") == "dev,main"
 	})
+}
+
+// TestDeleteDuringBuild: a repo deleted while its index is being built,
+// with the delete handled before the build finishes, keeps no index.
+func TestDeleteDuringBuild(t *testing.T) {
+	f := newFixture(t)
+	f.commit("r", "main", map[string]string{"a.txt": "needle\n"}, t0)
+	orig := buildIndex
+	t.Cleanup(func() { buildIndex = orig })
+	buildIndex = func(ctx context.Context, dir, name string, r *git.Repository, refs []selectedRef) (int, error) {
+		// Removing the metadata is what makes a repo gone. (Delete would
+		// also move the directory, which Windows refuses while the build
+		// has files in it open.)
+		if err := f.st.Delete(store.KeyRepoMeta(name)); err != nil {
+			t.Error(err)
+		}
+		if err := f.svc.Drop(name); err != nil { // what the repo.delete event does
+			t.Error(err)
+		}
+		return orig(ctx, dir, name, r, refs)
+	}
+	if err := f.svc.IndexRepo(context.Background(), "r", false); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := f.svc.State("r"); ok {
+		t.Errorf("state survived: %+v", st)
+	}
+	if names, err := indexedRepos(f.svc.opts.Dir); err != nil || names["r"] {
+		t.Errorf("shards survived: %v %v", names, err)
+	}
 }

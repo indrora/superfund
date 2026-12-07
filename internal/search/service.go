@@ -273,9 +273,19 @@ func (s *Service) worker(ctx context.Context) {
 func (s *Service) IndexRepo(ctx context.Context, name string, force bool) error {
 	unlock := s.locks.Lock(name)
 	defer unlock()
+	// Drop doesn't wait for builds (the event listener must not stall
+	// behind one), so a repo deleted or renamed away while this run worked
+	// would get its shards and state back. Check again at the end.
+	defer func() {
+		if _, err := s.opts.Repos.Get(name); errors.Is(err, repo.ErrNotFound) {
+			if err := s.Drop(name); err != nil {
+				s.log.Warn("search: drop index of a removed repo", "repo", name, "err", err)
+			}
+		}
+	}()
 	meta, err := s.opts.Repos.Get(name)
 	if errors.Is(err, repo.ErrNotFound) {
-		return s.Drop(name)
+		return nil // the deferred check drops its index
 	} else if err != nil {
 		return err
 	}
@@ -302,7 +312,7 @@ func (s *Service) IndexRepo(ctx context.Context, name string, force bool) error 
 	ctx, cancel := context.WithTimeout(ctx, indexTimeout)
 	defer cancel()
 	start := time.Now()
-	docs, err := build(ctx, s.opts.Dir, name, r, refs)
+	docs, err := buildIndex(ctx, s.opts.Dir, name, r, refs)
 	st := State{Refs: map[string]string{}, Head: headOf(refs), Docs: docs, IndexedAt: time.Now().UTC(),
 		Took: time.Since(start).Round(time.Millisecond).String(), Truncated: dropped}
 	for _, ref := range refs {
