@@ -474,6 +474,12 @@ func (a *App) Reload() error {
 		cfg.Server.HTTP.AutocertDomains = old.Server.HTTP.AutocertDomains
 		cfg.Repos.Root = old.Repos.Root
 		cfg.Repos.Keyfile = old.Repos.Keyfile
+		// Read only when the services started; keeping the old values makes
+		// what functl status shows match what is running.
+		cfg.Server.HTTP.TrustedProxies = old.Server.HTTP.TrustedProxies
+		cfg.Server.Hooks.User, cfg.Server.Hooks.Group = old.Server.Hooks.User, old.Server.Hooks.Group
+		cfg.Server.Hooks.Workers = old.Server.Hooks.Workers
+		cfg.Search.Workers = old.Search.Workers
 	}
 	if err := a.reconcile(cfg); err != nil {
 		return err
