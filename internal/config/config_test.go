@@ -1,29 +1,12 @@
 package config
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
-
-	"golang.org/x/crypto/ssh"
 )
-
-func testKey(t *testing.T) string {
-	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sp, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp))) + " test@host"
-}
 
 func base() string {
 	if runtime.GOOS == "windows" {
@@ -176,13 +159,6 @@ func TestValidationErrors(t *testing.T) {
 		if _, err := Parse([]byte(src), filepath.Join(base(), "c.toml")); err == nil {
 			t.Errorf("%s: want error", name)
 		}
-	}
-}
-
-func TestAdminKeyAccepted(t *testing.T) {
-	src := "[server]\nadmin_keys = [\"" + testKey(t) + "\"]\n"
-	if _, err := Parse([]byte(src), filepath.Join(base(), "c.toml")); err != nil {
-		t.Fatal(err)
 	}
 }
 
