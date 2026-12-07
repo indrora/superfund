@@ -322,6 +322,7 @@ func isDir(c *object.Commit, p string) bool {
 // refInfo is a branch or tag for the refs page and the ref picker.
 type refInfo struct {
 	Name    string
+	Query   string // value for ?h=: the full ref for tags, see listRefs
 	Hash    string
 	Subject string
 	When    time.Time
@@ -347,7 +348,13 @@ func listRefs(r *git.Repository) (branches, tags []refInfo, err error) {
 		if err != nil {
 			return nil // a tag of a tree or blob: skip it
 		}
-		ri := refInfo{Name: n.Short(), Hash: c.Hash.String(), Subject: subject(c.Message), When: c.Committer.When, Head: n == headTarget}
+		// A branch wins over a tag of the same short name in resolveRev,
+		// so tag links carry the full ref name to reach the tag.
+		query := n.Short()
+		if n.IsTag() {
+			query = n.String()
+		}
+		ri := refInfo{Name: n.Short(), Query: query, Hash: c.Hash.String(), Subject: subject(c.Message), When: c.Committer.When, Head: n == headTarget}
 		if n.IsBranch() {
 			branches = append(branches, ri)
 		} else {

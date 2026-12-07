@@ -64,7 +64,6 @@ var funcs = template.FuncMap{
 	"pathq":     escapePath,
 	"subject":   subject,
 	"dirOfPath": dirOf,
-	"query":     url.QueryEscape,
 	"add":       func(a, b int) int { return a + b },
 	"diffClass": func(k byte) string {
 		switch k {

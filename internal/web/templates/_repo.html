@@ -48,8 +48,8 @@
     <span class="muted">{{if .Rev.Ref}}{{if .Rev.Ref.IsTag}}tag{{else}}branch{{end}}{{else}}commit{{end}}:</span> {{.Rev.Name}}
   </summary>
   <div class="menu">
-    {{if .Branches}}<h4>Branches</h4><ul>{{range .Branches}}<li><a href="{{$.PickURL .Name}}">{{.Name}}</a>{{if .Head}} <span class="badge">default</span>{{end}}</li>{{end}}</ul>{{end}}
-    {{if .Tags}}<h4>Tags</h4><ul>{{range .Tags}}<li><a href="{{$.PickURL .Name}}">{{.Name}}</a></li>{{end}}</ul>{{end}}
+    {{if .Branches}}<h4>Branches</h4><ul>{{range .Branches}}<li><a href="{{$.PickURL .Query}}">{{.Name}}</a>{{if .Head}} <span class="badge">default</span>{{end}}</li>{{end}}</ul>{{end}}
+    {{if .Tags}}<h4>Tags</h4><ul>{{range .Tags}}<li><a href="{{$.PickURL .Query}}">{{.Name}}</a></li>{{end}}</ul>{{end}}
   </div>
 </details>
 {{end}}

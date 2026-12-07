@@ -3,6 +3,7 @@ package web
 import (
 	"archive/zip"
 	"context"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -601,4 +602,55 @@ func TestBlobLineLimit(t *testing.T) {
 		t.Errorf("page is %d bytes", len(body))
 	}
 	expect(t, body, "too long to show", `href="/repo/long/raw/empty.txt"`)
+}
+
+// TestTagLinksAreUnambiguous: with a branch and a tag both named v1, every
+// link to the tag must show the tag, not the branch that wins on a bare
+// "?h=v1".
+func TestTagLinksAreUnambiguous(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.repos.Create("twins", repo.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.repos.Open("twins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onBranch := commitFile(t, r, nil, "branch.txt", "b\n", "On the branch")
+	onTag := commitFile(t, r, nil, "tag.txt", "t\n", "On the tag")
+	for name, h := range map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/heads/main": onBranch, "refs/heads/v1": onBranch, "refs/tags/v1": onTag,
+	} {
+		if err := r.Storer.SetReference(plumbing.NewHashReference(name, h)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// hrefAfter is the first link after marker, as a browser would follow it.
+	hrefAfter := func(body, marker, prefix string) string {
+		t.Helper()
+		i := strings.Index(body, marker)
+		if i < 0 {
+			t.Fatalf("no %q in page", marker)
+		}
+		j := strings.Index(body[i:], `href="`+prefix)
+		if j < 0 {
+			t.Fatalf("no link to %s after %q", prefix, marker)
+		}
+		rest := body[i+j+len(`href="`):]
+		return html.UnescapeString(rest[:strings.IndexByte(rest, '"')])
+	}
+
+	_, refs := f.get(t, "/repo/twins/refs")
+	_, summary := f.get(t, "/repo/twins")
+	_, graph := f.get(t, "/repo/twins/commits?all=1")
+	for where, link := range map[string]string{
+		"refs page":   hrefAfter(refs, `<h2 class="section">Tags`, "/repo/twins/tree"),
+		"ref picker":  hrefAfter(summary, "<h4>Tags</h4>", "/repo/twins/tree"),
+		"graph label": hrefAfter(graph, `class="reflabel tag"`, "/repo/twins/commits"),
+	} {
+		_, body := f.get(t, link)
+		if !strings.Contains(body, "On the tag") || strings.Contains(body, "On the branch") {
+			t.Errorf("%s: %s shows the branch, not the tag", where, link)
+		}
+	}
 }

@@ -33,8 +33,9 @@ type graphLine struct {
 
 // graphRef is a ref label shown next to a commit.
 type graphRef struct {
-	Name string
-	Kind string // "head", "branch" or "tag"
+	Name  string
+	Kind  string // "head", "branch" or "tag"
+	Query string // value for ?h= (refInfo.Query)
 }
 
 // graphRow is one commit with its slice of the graph.
@@ -219,10 +220,10 @@ func refLabels(branches, tags []refInfo) map[string][]graphRef {
 		if b.Head {
 			kind = "head"
 		}
-		out[b.Hash] = append(out[b.Hash], graphRef{Name: b.Name, Kind: kind})
+		out[b.Hash] = append(out[b.Hash], graphRef{Name: b.Name, Kind: kind, Query: b.Query})
 	}
 	for _, t := range tags {
-		out[t.Hash] = append(out[t.Hash], graphRef{Name: t.Name, Kind: "tag"})
+		out[t.Hash] = append(out[t.Hash], graphRef{Name: t.Name, Kind: "tag", Query: t.Query})
 	}
 	return out
 }
