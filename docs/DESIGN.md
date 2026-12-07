@@ -414,7 +414,9 @@ The order matters. Authorization happens **before** any objects are written.
    the same filesystem as the repos. `gitutil.CheckIncoming` then vets it against the
    repository, like git's `receive.fsckObjects` plus its connectivity check: every new tip
    exists, every incoming commit, tree and tag links only to objects in the push or the
-   repository (submodule entries excepted), and every tree entry name passes
+   repository (submodule entries excepted), each of the type the link calls for (a tree
+   for a commit's tree, a commit for a parent, a blob for a file entry, what a tag
+   declares; `invalid objects` otherwise), and every tree entry name passes
    `names.CheckTreePath` (§5.1). Only if that passes are the object files moved in (index
    files before their packs), under the repo lock and only after checking that the repo is
    still the one the pack was checked against (same name, `created` and random `instance`

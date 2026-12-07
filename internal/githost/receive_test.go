@@ -539,3 +539,49 @@ func TestDeleteIfEmptyUnreadableRefs(t *testing.T) {
 		t.Fatalf("repository was deleted: %v", err)
 	}
 }
+
+// TestPushWrongTypes: objects that link to an object of the wrong type are
+// refused like git fsck would, whether the target is in the push or already
+// in the repository.
+func TestPushWrongTypes(t *testing.T) {
+	p := newPusher(t)
+	zero := plumbing.ZeroHash
+	base := p.commit("", "a.txt") // commit, tree, blob
+	p.push([]command{{zero, base[0], "refs/heads/main"}}, base)
+	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(9000, 0)}
+	commitOf := func(tree plumbing.Hash, parents ...plumbing.Hash) plumbing.Hash {
+		return gittest.Store(p.t, p.src, &object.Commit{Author: sig, Committer: sig, Message: "bad\n", TreeHash: tree, ParentHashes: parents})
+	}
+	newBlob := gittest.Blob(p.t, p.src, "fresh\n")
+	newTree := gittest.Store(p.t, p.src, &object.Tree{Entries: []object.TreeEntry{{Name: "f", Mode: filemode.Regular, Hash: newBlob}}})
+	dirIsBlob := gittest.Store(p.t, p.src, &object.Tree{Entries: []object.TreeEntry{{Name: "d", Mode: filemode.Dir, Hash: base[2]}}})
+	fileIsTree := gittest.Store(p.t, p.src, &object.Tree{Entries: []object.TreeEntry{{Name: "f", Mode: filemode.Regular, Hash: newTree}}})
+
+	// Each push sends exactly the objects listed, tip first; base's objects
+	// are already in the repository and aren't sent again.
+	cases := []struct {
+		name string
+		ref  string
+		objs []plumbing.Hash
+	}{
+		{"commit whose tree is a blob in the push", "refs/heads/bad", []plumbing.Hash{commitOf(newBlob), newBlob}},
+		{"commit whose tree is a blob in the repo", "refs/heads/bad", []plumbing.Hash{commitOf(base[2])}},
+		{"commit whose parent is a tree", "refs/heads/bad", []plumbing.Hash{commitOf(base[1], base[1])}},
+		{"dir entry that is a blob", "refs/heads/bad", []plumbing.Hash{commitOf(dirIsBlob, base[0]), dirIsBlob}},
+		{"file entry that is a tree", "refs/heads/bad", []plumbing.Hash{commitOf(fileIsTree, base[0]), fileIsTree, newTree, newBlob}},
+		{"tag that says commit but names a blob", "refs/tags/bad", []plumbing.Hash{p.tag("bad", base[2], plumbing.CommitObject)}},
+	}
+	for _, tc := range cases {
+		tip := tc.objs[0]
+		out := p.push([]command{{zero, tip, tc.ref}}, tc.objs)
+		if !strings.Contains(out, "ng "+tc.ref+" invalid objects") || p.stored(tip) {
+			t.Errorf("%s: %q", tc.name, out)
+		}
+	}
+
+	// A tag that tells the truth about a blob is fine.
+	good := p.tag("blob", base[2], plumbing.BlobObject)
+	if out := p.push([]command{{zero, good, "refs/tags/blob"}}, []plumbing.Hash{good}); !strings.Contains(out, "ok refs/tags/blob") {
+		t.Errorf("honest blob tag: %q", out)
+	}
+}
