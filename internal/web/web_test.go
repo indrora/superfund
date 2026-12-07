@@ -18,6 +18,8 @@ import (
 	"charm.land/log/v2"
 	"github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/indrora/superfund/internal/archive"
 	"github.com/indrora/superfund/internal/config"
@@ -535,4 +537,68 @@ func TestSearchPages(t *testing.T) {
 
 	_, body = f.get(t, "/search")
 	expect(t, body, "query syntax")
+}
+
+// commitFile stores a commit whose tree holds just one file, straight into
+// r's object store, and returns its hash. parent may be nil.
+func commitFile(t *testing.T, r *git.Repository, parent *plumbing.Hash, name, content, msg string) plumbing.Hash {
+	t.Helper()
+	store := func(o interface {
+		Encode(plumbing.EncodedObject) error
+	}) plumbing.Hash {
+		obj := r.Storer.NewEncodedObject()
+		if err := o.Encode(obj); err != nil {
+			t.Fatal(err)
+		}
+		h, err := r.Storer.SetEncodedObject(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	blob := r.Storer.NewEncodedObject()
+	blob.SetType(plumbing.BlobObject)
+	if w, err := blob.Writer(); err != nil {
+		t.Fatal(err)
+	} else {
+		_, _ = io.WriteString(w, content)
+		_ = w.Close()
+	}
+	blobHash, err := r.Storer.SetEncodedObject(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := store(&object.Tree{Entries: []object.TreeEntry{{Name: name, Mode: filemode.Regular, Hash: blobHash}}})
+	sig := object.Signature{Name: "Alice", Email: "alice@example.com", When: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)}
+	c := &object.Commit{Author: sig, Committer: sig, Message: msg, TreeHash: tree}
+	if parent != nil {
+		c.ParentHashes = []plumbing.Hash{*parent}
+	}
+	return store(c)
+}
+
+// TestBlobLineLimit: a file small in bytes but of very many lines would
+// make one table row per line; it gets the "view raw" note instead.
+func TestBlobLineLimit(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.repos.Create("long", repo.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.repos.Open("long")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1 MB of newlines: under every byte limit, a million lines.
+	head := commitFile(t, r, nil, "empty.txt", strings.Repeat("\n", 1<<20), "lines")
+	if err := r.Storer.SetReference(plumbing.NewHashReference("refs/heads/main", head)); err != nil {
+		t.Fatal(err)
+	}
+	res, body := f.get(t, "/repo/long/blob/empty.txt")
+	if res.StatusCode != 200 {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	if len(body) > 64<<10 {
+		t.Errorf("page is %d bytes", len(body))
+	}
+	expect(t, body, "too long to show", `href="/repo/long/raw/empty.txt"`)
 }

@@ -412,10 +412,7 @@ func (s *Server) blob(c *gin.Context, name, rawPath string) {
 	case render.IsBinary(content):
 		data.Binary = true
 	default:
-		data.Lines = strings.Count(string(content), "\n")
-		if len(content) > 0 && content[len(content)-1] != '\n' {
-			data.Lines++
-		}
+		data.Lines = render.CountLines(content)
 		data.Language = render.Language(fpath, content)
 		data.Markdown = render.IsMarkdown(fpath)
 		data.Plain = c.Query("plain") == "1"
@@ -423,7 +420,11 @@ func (s *Server) blob(c *gin.Context, name, rawPath string) {
 			data.Rendered = render.Markdown(content, dirOf(fpath), data.linkResolver())
 		} else {
 			code, err := render.Highlight(fpath, content)
-			if err != nil {
+			if errors.Is(err, render.ErrTooLong) {
+				// Small in bytes but too many lines: one table row each
+				// would make a huge page. Point at raw, as for big files.
+				data.TooBig = true
+			} else if err != nil {
 				s.serverError(c, err)
 				return
 			}

@@ -5,6 +5,7 @@ package render
 
 import (
 	"bytes"
+	"errors"
 	"html/template"
 	"path"
 	"strings"
@@ -20,6 +21,17 @@ import (
 // text files are shown plain; this keeps one huge file from tying up the
 // server (§14.2).
 const MaxHighlightSize = 1 << 20
+
+// MaxLines is the most lines Highlight renders. Every line becomes a
+// table row with its own anchor, about 130 bytes of HTML even when the
+// line is empty, so the byte limits alone don't bound the page: 4 MB of
+// newlines would be over 500 MB of HTML. 20,000 lines of code is a few
+// MB of HTML, already more than a browser displays comfortably, and few
+// hand-written files are longer.
+const MaxLines = 20_000
+
+// ErrTooLong is returned by Highlight for text of more than MaxLines lines.
+var ErrTooLong = errors.New("render: too many lines to show")
 
 // StyleName is the chroma style used for code. Light, to match the UI.
 const StyleName = "github"
@@ -77,10 +89,24 @@ func pickLexer(filename string, content []byte) chroma.Lexer {
 	return nil
 }
 
+// CountLines is the number of lines in text; a last line without a
+// newline counts.
+func CountLines(content []byte) int {
+	n := bytes.Count(content, []byte("\n"))
+	if len(content) > 0 && content[len(content)-1] != '\n' {
+		n++
+	}
+	return n
+}
+
 // Highlight renders text as a highlighted table with linkable line numbers
 // (#L1, #L2, ...). Files over MaxHighlightSize are rendered without
-// highlighting but still with line numbers.
+// highlighting but still with line numbers. Text of more than MaxLines
+// lines gives ErrTooLong.
 func Highlight(filename string, content []byte) (template.HTML, error) {
+	if CountLines(content) > MaxLines {
+		return "", ErrTooLong
+	}
 	var lexer chroma.Lexer
 	if len(content) <= MaxHighlightSize {
 		lexer = pickLexer(filename, content)
