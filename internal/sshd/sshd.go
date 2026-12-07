@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/log/v2"
@@ -45,7 +47,21 @@ type Server struct {
 	opts Options
 	srv  *ssh.Server
 	log  *log.Logger
+
+	// Sessions in progress. The ssh library doesn't wait for handlers when
+	// it closes connections, so Shutdown does (sessions.Wait), and running
+	// counts them for logs and tests.
+	sessions sync.WaitGroup
+	running  atomic.Int32
 }
+
+// DrainTimeout is how long Shutdown waits for handlers of sessions it cut
+// off. Their connections are closed, so they fail at their next read or
+// write; this only covers work between two of those.
+const DrainTimeout = 5 * time.Second
+
+// Running is the number of sessions in progress.
+func (s *Server) Running() int { return int(s.running.Load()) }
 
 // New builds the server. The host key at server.ssh.host_key is generated
 // (ed25519) if it doesn't exist.
@@ -89,16 +105,25 @@ func (s *Server) Serve(l net.Listener) error {
 }
 
 // Shutdown stops accepting connections and waits (until ctx ends) for open
-// sessions to finish.
+// sessions to finish. Sessions still open then are cut off, and Shutdown
+// waits up to DrainTimeout more for their handlers to return, so whatever
+// they were writing (refs, events) is done before the caller closes the
+// store. It reports an error if some never returned.
 func (s *Server) Shutdown(ctx context.Context) error {
 	err := s.srv.Shutdown(ctx)
 	if errors.Is(err, context.DeadlineExceeded) {
-		return s.srv.Close()
+		err = s.srv.Close()
+	}
+	done := make(chan struct{})
+	go func() { s.sessions.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(DrainTimeout):
+		err = errors.Join(err, fmt.Errorf("sshd: %d sessions still running after shutdown", s.Running()))
 	}
 	return err
 }
 
-// lookup finds a key among the admin keys, then the keyfile.
 func (s *Server) lookup(pub ssh.PublicKey) (keys.Key, bool, bool) {
 	if k, ok := s.opts.Admins().Lookup(pub); ok {
 		return k, true, true
@@ -121,6 +146,12 @@ func (s *Server) authorize(ctx ssh.Context, pub ssh.PublicKey) bool {
 
 // handle runs one session.
 func (s *Server) handle(sess ssh.Session) {
+	s.sessions.Add(1)
+	s.running.Add(1)
+	defer func() {
+		s.running.Add(-1)
+		s.sessions.Done()
+	}()
 	start := time.Now()
 	code := 1
 	raw := sess.RawCommand()

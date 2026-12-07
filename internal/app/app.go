@@ -39,9 +39,11 @@ import (
 const (
 	gcInterval    = 10 * time.Minute
 	purgeInterval = time.Hour
-	// shutdownGrace is how long open SSH sessions get to finish on shutdown.
-	shutdownGrace = 10 * time.Second
 )
+
+// shutdownGrace is how long open SSH sessions and HTTP requests each get to
+// finish on shutdown. A variable so tests can shorten it.
+var shutdownGrace = 10 * time.Second
 
 // App is a running Superfund instance.
 type App struct {
@@ -66,6 +68,8 @@ type App struct {
 
 	reloadMu sync.Mutex
 	wg       sync.WaitGroup
+	// httpActive counts web requests in progress (trackHTTP).
+	httpActive sync.WaitGroup
 }
 
 // New opens the data root, database, keyfile and repo manager, and
@@ -300,16 +304,61 @@ func (a *App) Run(ctx context.Context) error {
 	a.goLoop(func() { a.purgeLoop(ctx) })
 
 	<-ctx.Done()
-	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
-	defer cancel()
-	if err := httpSrv.Shutdown(shutCtx); err != nil {
-		a.Log.Warn("http shutdown", "err", err)
-		_ = httpSrv.Close()
-	}
-	if err := a.SSH.Shutdown(shutCtx); err != nil {
-		a.Log.Warn("ssh shutdown", "err", err)
-	}
+	a.shutdown(a.stopHTTP(httpSrv), stopper{name: "ssh", stop: a.SSH.Shutdown})
 	return nil
+}
+
+// stopper is one listener's shutdown: stop gracefully until ctx ends, then
+// cut off what's left and wait (bounded) for its handlers to return.
+type stopper struct {
+	name string
+	stop func(ctx context.Context) error
+}
+
+// shutdown runs every stopper at once, each with its own shutdownGrace: one
+// shared deadline let a slow HTTP clone use up the time open pushes over
+// SSH were meant to get. When it returns, no handler is still writing
+// (refs, events), so Close can shut the store.
+func (a *App) shutdown(stoppers ...stopper) {
+	var wg sync.WaitGroup
+	for _, st := range stoppers {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+			defer cancel()
+			if err := st.stop(ctx); err != nil {
+				a.Log.Warn("shutdown", "listener", st.name, "err", err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// stopHTTP is the stopper for the web listener.
+func (a *App) stopHTTP(srv *http.Server) stopper {
+	return stopper{name: "http", stop: func(ctx context.Context) error {
+		err := srv.Shutdown(ctx)
+		if err != nil {
+			_ = srv.Close() // cut off requests still running
+		}
+		done := make(chan struct{})
+		go func() { a.httpActive.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(sshd.DrainTimeout):
+			err = errors.Join(err, errors.New("requests still running after shutdown"))
+		}
+		return err
+	}}
+}
+
+// trackHTTP counts requests in progress for shutdown (net/http doesn't
+// wait for handlers once Close has cut their connections).
+func (a *App) trackHTTP(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a.httpActive.Add(1)
+		defer a.httpActive.Done()
+		h.ServeHTTP(w, r)
+	})
 }
 
 // startHTTP binds the web listener and serves it in the background: plain
@@ -319,7 +368,7 @@ func (a *App) startHTTP(cfg *config.Config) (*http.Server, error) {
 	hc := cfg.Server.HTTP
 	addr := net.JoinHostPort(hc.Host, fmt.Sprint(hc.Port))
 	srv := &http.Server{
-		Handler:           a.Web.Handler(),
+		Handler:           a.trackHTTP(a.Web.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// No WriteTimeout: clones of big repos legitimately take a while.

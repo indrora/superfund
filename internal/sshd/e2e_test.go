@@ -42,6 +42,7 @@ type env struct {
 	port   int
 	repos  *repo.Manager
 	events *events.Log
+	srv    *Server
 	gitCfg string
 
 	admin, alice, bob, outsider testKey
@@ -121,6 +122,7 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e.port = l.Addr().(*net.TCPAddr).Port
+	e.srv = srv
 	go func() { _ = srv.Serve(l) }()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
