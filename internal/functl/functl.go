@@ -40,6 +40,8 @@ type Backend struct {
 	Reload  func() error
 	Started time.Time
 	Log     *log.Logger
+	// Search is the indexer, for reindex and status; nil if unavailable.
+	Search Indexer
 }
 
 // Functl runs admin commands.
@@ -104,6 +106,7 @@ func New(b Backend) *Functl {
 		{group: "Operations", path: "log", args: "[repo] [--since 24h] [--type push] [-n 50] [--before ID]", help: "show the event log, newest first", run: logCmd},
 		{group: "Operations", path: "status", help: "show server status", run: status},
 		{group: "Operations", path: "config reload", help: "reload config.toml and the keyfile", run: configReload},
+		{group: "Operations", path: "reindex", args: "[repo]", help: "rebuild the search index (all repositories if none given)", run: reindex},
 		{group: "Operations", path: "cache flush", args: "[repo]", help: "drop cached data (safe; it is rebuilt)", run: cacheFlush},
 		{group: "Operations", path: "help", args: "[command]", help: "show this help", run: nil},
 	}
