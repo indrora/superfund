@@ -37,7 +37,8 @@ type Identity struct {
 	RemoteAddr string
 }
 
-func (id Identity) actor() events.Actor {
+// Actor is the identity as an event actor.
+func (id Identity) Actor() events.Actor {
 	return events.Actor{Name: id.Key.Name(), Fingerprint: id.Key.Fingerprint, RemoteAddr: id.RemoteAddr}
 }
 
@@ -226,7 +227,7 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 }
 
 func (s *Service) publish(typ, name string, id Identity, data any) {
-	ev, err := events.New(typ, name, id.actor(), data)
+	ev, err := events.New(typ, name, id.Actor(), data)
 	if err != nil {
 		s.Log.Error("build event", "type", typ, "err", err)
 		return
