@@ -3,6 +3,7 @@ package githost
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -50,7 +51,9 @@ func newPusher(t *testing.T) *pusher {
 	return &pusher{t: t, svc: &Service{Repos: repos, Bus: bus, Log: logger}, repos: repos, src: memory.NewStorage()}
 }
 
-func (p *pusher) store(o interface{ Encode(plumbing.EncodedObject) error }) plumbing.Hash {
+func (p *pusher) store(o interface {
+	Encode(plumbing.EncodedObject) error
+}) plumbing.Hash {
 	obj := p.src.NewEncodedObject()
 	if err := o.Encode(obj); err != nil {
 		p.t.Fatal(err)
@@ -113,8 +116,15 @@ func (p *pusher) push(cmds []command, objs []plumbing.Hash) string {
 		}
 	}
 	_ = enc.Flush()
-	if _, err := packfile.NewEncoder(&in, p.src, false).Encode(objs, 10); err != nil {
-		p.t.Fatal(err)
+	// git sends no pack when every command is a delete.
+	deletesOnly := true
+	for _, c := range cmds {
+		deletesOnly = deletesOnly && c.new.IsZero()
+	}
+	if !deletesOnly {
+		if _, err := packfile.NewEncoder(&in, p.src, false).Encode(objs, 10); err != nil {
+			p.t.Fatal(err)
+		}
 	}
 	var out, stderr bytes.Buffer
 	id := Identity{Admin: true}
@@ -217,5 +227,67 @@ func TestPushQuarantine(t *testing.T) {
 	_ = iter.ForEach(func(plumbing.EncodedObject) error { n++; return nil })
 	if n != 2 {
 		t.Errorf("repository holds %d commits, want 2", n)
+	}
+}
+
+// TestDeleteDefaultBranch: the default branch can only be deleted last, and
+// deleting it then moves the whole repository to the trash.
+func TestDeleteDefaultBranch(t *testing.T) {
+	p := newPusher(t)
+	zero := plumbing.ZeroHash
+	c := p.commit("", "a.txt")
+	out := p.push([]command{
+		{zero, c[0], "refs/heads/main"},
+		{zero, c[0], "refs/heads/dev"},
+		{zero, c[0], "refs/tags/v1"},
+	}, c)
+	if strings.Count(out, "ok refs/") != 3 {
+		t.Fatalf("setup: %q", out)
+	}
+
+	refused := func(what string, cmds []command) string {
+		t.Helper()
+		out := p.push(cmds, nil)
+		if !strings.Contains(out, "ng refs/heads/main refusing to delete the default branch") ||
+			!strings.Contains(out, "git push --force origin :main") {
+			t.Errorf("%s: %q", what, out)
+		}
+		if p.ref("refs/heads/main") != c[0] {
+			t.Fatalf("%s: main was deleted", what)
+		}
+		return out
+	}
+	refused("dev and v1 remain", []command{{c[0], zero, "refs/heads/main"}})
+	// A tag alone also keeps main, and so does a branch the same push creates.
+	out = refused("v1 remains", []command{{c[0], zero, "refs/heads/main"}, {c[0], zero, "refs/heads/dev"}})
+	if !strings.Contains(out, "ok refs/heads/dev") {
+		t.Fatalf("dev delete should still go through: %q", out)
+	}
+	out = refused("new branch created", []command{{c[0], zero, "refs/heads/main"}, {c[0], zero, "refs/tags/v1"}, {zero, c[0], "refs/heads/next"}})
+	if !strings.Contains(out, "ok refs/heads/next") || !strings.Contains(out, "ok refs/tags/v1") {
+		t.Fatalf("other commands should still go through: %q", out)
+	}
+	if out := p.push([]command{{c[0], zero, "refs/heads/next"}}, nil); !strings.Contains(out, "ok refs/heads/next") {
+		t.Fatalf("delete next: %q", out)
+	}
+
+	// main is the last ref: deleting it deletes the repository, into the trash.
+	out = p.push([]command{{c[0], zero, "refs/heads/main"}}, nil)
+	if !strings.Contains(out, "ok refs/heads/main") || !strings.Contains(out, "Deleted repository proj") {
+		t.Fatalf("last delete: %q", out)
+	}
+	if _, err := p.repos.Get("proj"); !errors.Is(err, repo.ErrNotFound) {
+		t.Fatalf("repo still exists: %v", err)
+	}
+	trash, err := p.repos.Trash()
+	if err != nil || len(trash) != 1 || trash[0].Name != "proj" {
+		t.Fatalf("trash = %+v, %v", trash, err)
+	}
+	// ...and it can be restored with its objects.
+	if _, err := p.repos.Restore(trash[0].ID, ""); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if !p.stored(c[0]) {
+		t.Error("restored repo lost its objects")
 	}
 }

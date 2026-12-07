@@ -123,12 +123,31 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 	}
 
 	// 3. Per-ref rules.
-	head := gitutil.HeadTarget(st)
 	rejected := make([]string, len(cmds))
-	anyAllowed := false
 	for i, c := range cmds {
-		rejected[i] = checkRef(c, id, head)
-		if rejected[i] == "" {
+		rejected[i] = checkRef(c)
+	}
+	// The default branch goes last: deleting it while any other branch or
+	// tag would remain is refused, and deleting it as the last ref deletes
+	// the repository (into the trash, so an admin can restore it).
+	head := gitutil.HeadTarget(st)
+	deleteRepo := false
+	if i := allowedDelete(cmds, rejected, head); i >= 0 {
+		left, err := refsAfter(st, cmds, rejected)
+		if err != nil {
+			return err
+		}
+		delete(left, head)
+		if len(left) > 0 {
+			rejected[i] = "refusing to delete the default branch while other branches or tags remain"
+			sess.Message(deleteHelp(head, len(left)))
+		} else {
+			deleteRepo = true
+		}
+	}
+	anyAllowed := false
+	for _, r := range rejected {
+		if r == "" {
 			anyAllowed = true
 		}
 	}
@@ -216,7 +235,13 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 			})
 		}
 	}
-	if len(updates) > 0 {
+	var trashed *repo.TrashEntry
+	if deleteRepo && len(updates) > 0 {
+		trashed = s.deleteIfEmptyLocked(name, st, id)
+	}
+	if trashed != nil {
+		// The repository is gone: no HEAD to fix, and DeleteLocked bumped refgen.
+	} else if len(updates) > 0 {
 		if err := s.fixHEAD(name, st, results); err != nil {
 			s.Log.Warn("could not set HEAD", "repo", name, "err", err)
 		}
@@ -236,6 +261,9 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 	if created {
 		sess.Message(fmt.Sprintf("Created repository %s", name))
 	}
+	if trashed != nil {
+		sess.Message(fmt.Sprintf("Deleted repository %s: its last branch is gone. It is in the trash as %s; an admin can restore it.", name, trashed.ID))
+	}
 	for _, res := range results {
 		if !res.OK() {
 			s.Log.Info("ref rejected", "repo", name, "who", id.Key.Name(), "ref", res.Name, "reason", res.Err)
@@ -250,6 +278,10 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 	if len(updates) > 0 {
 		s.publish(events.TypePush, name, id, events.PushData{Created: created, Commands: updates})
 		s.Log.Info("push", "repo", name, "who", id.Key.Name(), "refs", len(updates), "created", created)
+	}
+	if trashed != nil {
+		s.publish(events.TypeRepoDelete, name, id, events.ChangeData{Note: "trash " + trashed.ID + ", last branch deleted by push"})
+		s.Log.Info("repo deleted by push", "repo", name, "who", id.Key.Name(), "trash", trashed.ID)
 	}
 	return reportErr
 }
@@ -375,7 +407,7 @@ func (s *Service) pushKeys(name string) (*keys.Set, error) {
 
 // checkRef applies the per-ref rules of §7.2 and returns a rejection reason,
 // or "".
-func checkRef(c gitproto.Command, id Identity, head plumbing.ReferenceName) string {
+func checkRef(c gitproto.Command) string {
 	if !gitproto.IsVisibleRef(c.Name) {
 		return "only refs/heads/* and refs/tags/* can be pushed"
 	}
@@ -385,10 +417,86 @@ func checkRef(c gitproto.Command, id Identity, head plumbing.ReferenceName) stri
 	if strings.Contains(c.Name.String(), "\x00") {
 		return "invalid ref name"
 	}
-	if c.IsDelete() && c.Name == head && !id.Admin {
-		return "refusing to delete the default branch"
-	}
 	return ""
+}
+
+// allowedDelete returns the index of the not-yet-rejected command deleting
+// head, or -1. head is "" for a repository whose HEAD is unset.
+func allowedDelete(cmds []gitproto.Command, rejected []string, head plumbing.ReferenceName) int {
+	if head == "" {
+		return -1
+	}
+	for i, c := range cmds {
+		if rejected[i] == "" && c.IsDelete() && c.Name == head {
+			return i
+		}
+	}
+	return -1
+}
+
+// refsAfter lists the branches and tags st would hold once the commands not
+// rejected have run.
+func refsAfter(st storer.ReferenceStorer, cmds []gitproto.Command, rejected []string) (map[plumbing.ReferenceName]bool, error) {
+	out := map[plumbing.ReferenceName]bool{}
+	iter, err := st.IterReferences()
+	if err != nil {
+		return nil, err
+	}
+	err = iter.ForEach(func(r *plumbing.Reference) error {
+		if gitproto.IsVisibleRef(r.Name()) {
+			out[r.Name()] = true
+		}
+		return nil
+	})
+	iter.Close()
+	if err != nil {
+		return nil, err
+	}
+	for i, c := range cmds {
+		if rejected[i] != "" {
+			continue
+		}
+		if c.IsDelete() {
+			delete(out, c.Name)
+		} else {
+			out[c.Name] = true
+		}
+	}
+	return out, nil
+}
+
+// deleteHelp is the message sent when a push tries to delete the default
+// branch too early: it says how to delete the repository instead.
+func deleteHelp(head plumbing.ReferenceName, others int) string {
+	return fmt.Sprintf(`%s is this repository's default branch; it can only be deleted last.
+%d other branch(es) or tag(s) would remain.
+To delete the repository, delete every other branch and tag, then delete
+%s with a forced push:
+    git push --force origin :%s
+Deleting the last branch moves the repository to the trash, where an admin
+can restore it.`, head.Short(), others, head.Short(), head.Short())
+}
+
+// deleteIfEmptyLocked trashes the repository after a push deleted its
+// default branch, if no branch or tag is left; the caller holds the repo
+// lock. It re-reads the refs under that lock, since a concurrent push may
+// have added one since step 3. It returns nil if the repository stays.
+func (s *Service) deleteIfEmptyLocked(name string, st storer.ReferenceStorer, id Identity) *repo.TrashEntry {
+	left, err := refsAfter(st, nil, nil)
+	if err != nil {
+		s.Log.Warn("could not list refs after deleting the default branch", "repo", name, "err", err)
+		return nil
+	}
+	if len(left) > 0 {
+		return nil // fixHEAD picks a new default branch
+	}
+	entry, err := s.Repos.DeleteLocked(name, id.Key.Name())
+	if err != nil {
+		// The refs are gone either way; the empty repository stays.
+		s.Log.Error("could not delete emptied repository", "repo", name, "err", err)
+		return nil
+	}
+	return &entry
 }
 
 // checkObject verifies, after the pack is stored, that a branch points at a

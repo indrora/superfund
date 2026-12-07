@@ -281,7 +281,10 @@ func TestE2E(t *testing.T) {
 
 	t.Run("ref rules", func(t *testing.T) {
 		e := e.with(t)
+		// dev still exists, so main can't go yet; the client is told how to
+		// delete the repository instead.
 		e.failGit(e.alice, work, "refusing to delete the default branch", "push", e.url("proj"), ":main")
+		e.failGit(e.alice, work, "remote:     git push --force origin :main", "push", e.url("proj"), ":main")
 		e.failGit(e.alice, work, "only refs/heads/* and refs/tags/*", "push", e.url("proj"), "HEAD:refs/notes/x")
 		e.mustGit(e.alice, work, "push", "-q", e.url("proj"), ":dev")
 		if pe := e.pushEvents("proj"); pe[0].Commands[0].Kind != events.KindDelete {
