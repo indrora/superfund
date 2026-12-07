@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"charm.land/log/v2"
+	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
@@ -317,6 +319,74 @@ func TestDeleteLastBranchWhileRead(t *testing.T) {
 	_ = closeRepo()
 	if _, err := p.repos.Delete("proj", "admin"); err != nil {
 		t.Fatalf("delete after the reader closed: %v", err)
+	}
+}
+
+// TestPushRacesDelete: a repository deleted, or deleted and made again,
+// while a push uploads must not get the push's objects or refs. Before the
+// fix the push recreated repos/proj.git without metadata, which blocked the
+// name until a restart.
+func TestPushRacesDelete(t *testing.T) {
+	zero := plumbing.ZeroHash
+	for _, tc := range []struct {
+		name     string
+		existing bool // the repo exists before the push (else the push creates it)
+		recreate bool // something else takes the name after the delete
+	}{
+		{"delete", true, false},
+		{"delete and recreate", true, true},
+		{"auto-created then deleted", false, false},
+		{"auto-created then replaced", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPusher(t)
+			base := p.commit("", "a.txt")
+			if tc.existing {
+				p.push([]command{{zero, base[0], "refs/heads/main"}}, base)
+			}
+			next := p.commit("", "b.txt")
+			p.svc.beforeRefs = func() {
+				p.svc.beforeRefs = nil
+				if _, err := p.repos.Delete("proj", "admin"); err != nil {
+					t.Errorf("delete during push: %v", err)
+				}
+				if tc.recreate {
+					if _, err := p.repos.Create("proj", repo.CreateOptions{}); err != nil {
+						t.Errorf("recreate during push: %v", err)
+					}
+				}
+			}
+			out := p.push([]command{{zero, next[0], "refs/heads/dev"}}, next)
+			if !strings.Contains(out, "ng refs/heads/dev repository was deleted or replaced") {
+				t.Errorf("push output: %q", out)
+			}
+			if !tc.recreate {
+				// Nothing may have made the directory again...
+				if _, err := os.Stat(p.repos.Path("proj")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("deleted repo's directory is back: %v", err)
+				}
+				// ...so the name is free.
+				if _, err := p.repos.Create("proj", repo.CreateOptions{}); err != nil {
+					t.Fatalf("create after the raced push: %v", err)
+				}
+			}
+			// The repo now under the name holds nothing the push sent.
+			if p.stored(next[0]) || p.ref("refs/heads/dev") != zero {
+				t.Error("the push's objects or ref landed in the new repo")
+			}
+			// Nor did they go into the trashed copy.
+			trash, err := p.repos.Trash()
+			if err != nil || len(trash) != 1 {
+				t.Fatalf("trash = %+v, %v", trash, err)
+			}
+			tr, err := git.PlainOpen(filepath.Join(p.repos.Root(), "trash", trash[0].ID+".git"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tr.Storer.EncodedObject(plumbing.AnyObject, next[0]); err == nil {
+				t.Error("the push's objects landed in the trashed repo")
+			}
+		})
 	}
 }
 

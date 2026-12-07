@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"time"
@@ -72,6 +73,23 @@ type Meta struct {
 	GlobalLog   *bool         `json:"global_log,omitempty"` // nil = default for visibility
 	Created     time.Time     `json:"created"`
 	Hooks       HookOverrides `json:"hooks,omitzero"`
+	// Instance is random, set when the repo is made and kept through
+	// renames, trash and restore. It tells this repo from a later one that
+	// reuses its name (SameRepo); Created alone can't, since the clock on
+	// some systems only ticks every half millisecond. Repos made before it
+	// existed have none.
+	Instance string `json:"instance,omitempty"`
+}
+
+// newInstance returns a fresh Meta.Instance.
+func newInstance() string { return rand.Text() }
+
+// SameRepo reports whether o describes the same repository as m: not just
+// the same name, but the same one, not deleted and made again in between.
+// Long operations that let go of the repo lock (a push uploading its pack)
+// check this when they take it back.
+func (m Meta) SameRepo(o Meta) bool {
+	return m.Name == o.Name && m.Instance == o.Instance && m.Created.Equal(o.Created)
 }
 
 // ShowInGlobalLog is the effective global_log setting (§12.2): explicit if

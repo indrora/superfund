@@ -314,7 +314,7 @@ All values are JSON unless noted. Keys are `/`-separated byte strings.
 | Prefix | Purpose | Lifetime |
 |---|---|---|
 | `schema/version` | migration guard | permanent |
-| `meta/repo/<name>` | `{visibility, locked, description, created, mirror, global_log, hooks:{enabled,timeout,max_output}}` (HEAD lives in the git repo itself, not here) | permanent |
+| `meta/repo/<name>` | `{visibility, locked, description, created, instance, mirror, global_log, hooks:{enabled,timeout,max_output}}` (HEAD lives in the git repo itself, not here) | permanent |
 | `ev/r/<name>/<ulid>` | per-repo event | `log.retention` TTL |
 | `ev/g/<ulid>` | global event (§11) | `log.retention` TTL |
 | `mirror/<name>/state` | last sync time/result, upstream tips seen, last timestamp ref per branch | permanent |
@@ -416,7 +416,10 @@ The order matters. Authorization happens **before** any objects are written.
    exists, every incoming commit, tree and tag links only to objects in the push or the
    repository (submodule entries excepted), and every tree entry name passes
    `names.CheckTreePath` (§5.1). Only if that passes are the object files moved in (index
-   files before their packs). Otherwise every ref is refused (`missing necessary objects`
+   files before their packs), under the repo lock and only after checking that the repo is
+   still the one the pack was checked against (same name, `created` and random `instance`
+   in its metadata): a repo deleted, renamed or replaced while the pack uploaded refuses
+   every ref and stores nothing, rather than having its directory made again. Otherwise every ref is refused (`missing necessary objects`
    or `tree contains an unsafe path`), nothing is stored, and an auto-created repo is
    removed again. The repository is trusted to be complete, because everything in it passed
    this check, so the walk covers only the incoming objects. Clients are asked for

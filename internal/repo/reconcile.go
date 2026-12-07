@@ -55,7 +55,7 @@ func (m *Manager) Reconcile(mirrors []string) (ReconcileReport, error) {
 		if m.Exists(name) {
 			continue
 		}
-		meta := Meta{Name: name, Visibility: Public, Mirror: isMirror[name], Created: m.now().UTC()}
+		meta := Meta{Name: name, Visibility: Public, Mirror: isMirror[name], Created: m.now().UTC(), Instance: newInstance()}
 		if err := m.st.Put(store.KeyRepoMeta(name), meta, 0); err != nil {
 			return rep, err
 		}

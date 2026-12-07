@@ -41,11 +41,27 @@ func (m *Manager) NewQuarantine() (*Quarantine, error) {
 // MoveInto moves the quarantined objects into repo name's object store.
 // Index files go before their packs, since readers find packs by their
 // .pack file and then open the index. Object files are named by their
-// content, so no lock is needed: a concurrent push moving the same pack in
-// finds it already there.
+// content, so a concurrent push moving the same pack in finds it already
+// there.
+//
+// The caller must hold Lock(name), and should have checked (Meta.SameRepo)
+// that the repository it checked the objects against is still the one under
+// that name. MoveInto itself refuses with ErrNotFound if the repository is
+// gone: creating its directory here would leave a repo without metadata
+// holding objects whose history went to the trash with the old one.
 func (q *Quarantine) MoveInto(m *Manager, name string) error {
 	if q == nil || q.Storer == nil {
 		return errors.New("repo: quarantine closed")
+	}
+	if m == nil {
+		return errors.New("repo: quarantine: nil manager")
+	}
+	dst := filepath.Join(m.Path(name), "objects")
+	if !m.Exists(name) {
+		return fmt.Errorf("repo: quarantine: %w: %s", ErrNotFound, name)
+	}
+	if fi, err := os.Stat(dst); err != nil || !fi.IsDir() {
+		return fmt.Errorf("repo: quarantine: %w: %s (no object store)", ErrNotFound, name)
 	}
 	// Windows can't rename files that are still open.
 	if err := q.Storer.Close(); err != nil {
@@ -53,7 +69,6 @@ func (q *Quarantine) MoveInto(m *Manager, name string) error {
 	}
 	q.Storer = nil
 	src := filepath.Join(q.dir, "objects")
-	dst := filepath.Join(m.Path(name), "objects")
 	var moves [][2]string
 	err := filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -86,6 +101,8 @@ func (q *Quarantine) MoveInto(m *Manager, name string) error {
 	}
 	sort.SliceStable(moves, func(i, j int) bool { return rank(moves[i][0]) < rank(moves[j][0]) })
 	for _, mv := range moves {
+		// Only subdirectories of the existing objects/ (pack/, the loose
+		// objects' fan-out) are made here; objects/ itself was checked above.
 		if err := os.MkdirAll(filepath.Dir(mv[1]), 0o755); err != nil {
 			return fmt.Errorf("repo: quarantine: %w", err)
 		}

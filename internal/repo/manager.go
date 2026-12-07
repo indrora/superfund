@@ -241,6 +241,7 @@ func (m *Manager) CreateLocked(name string, opts CreateOptions) (Meta, error) {
 		Visibility:  vis,
 		Mirror:      opts.Mirror,
 		Created:     m.now().UTC(),
+		Instance:    newInstance(),
 	}
 	if err := m.st.Put(store.KeyRepoMeta(name), meta, 0); err != nil {
 		_ = os.RemoveAll(path)
