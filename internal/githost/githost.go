@@ -1,0 +1,398 @@
+// Package githost applies Superfund's rules to git fetches and pushes
+// (DESIGN.md §7, §8): who may push where, auto-creating repos, picking HEAD,
+// classifying ref updates, and publishing push events. The wire protocol
+// itself lives in gitproto; transports (SSH now, HTTP for fetches later) call
+// into this package.
+package githost
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+
+	"charm.land/log/v2"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/plumbing/storer"
+	"github.com/go-git/go-git/v5/storage/memory"
+	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/gitproto"
+	"github.com/indrora/superfund/internal/keys"
+	"github.com/indrora/superfund/internal/repo"
+)
+
+// PushKeysFile is the in-repo file that restricts who may push (§8).
+const PushKeysFile = ".push-keys"
+
+// ErrDenied is returned (wrapped, with the reason) when a push or fetch is
+// refused as a whole. The reason has already been shown to the client.
+var ErrDenied = errors.New("denied")
+
+// Identity is who is on the other end of a session.
+type Identity struct {
+	Key        keys.Key
+	Admin      bool
+	RemoteAddr string
+}
+
+func (id Identity) actor() events.Actor {
+	return events.Actor{Name: id.Key.Name(), Fingerprint: id.Key.Fingerprint, RemoteAddr: id.RemoteAddr}
+}
+
+// Service handles fetches and pushes.
+type Service struct {
+	Repos *repo.Manager
+	Bus   *events.Bus
+	Log   *log.Logger
+}
+
+// denied tells the client why (on stderr, which git prints as-is) and
+// returns a wrapped ErrDenied.
+func denied(stderr io.Writer, format string, args ...any) error {
+	msg := fmt.Sprintf(format, args...)
+	if stderr != nil {
+		_, _ = fmt.Fprintf(stderr, "ERROR: %s\n", msg)
+	}
+	return fmt.Errorf("%w: %s", ErrDenied, msg)
+}
+
+// UploadPack serves a fetch or clone of the named repo.
+func (s *Service) UploadPack(ctx context.Context, name string, id *Identity, r io.Reader, w, stderr io.Writer) error {
+	if _, err := s.Repos.Get(name); err != nil {
+		return denied(stderr, "repository %q not found", name)
+	}
+	gr, err := s.Repos.Open(name)
+	if err != nil {
+		return err
+	}
+	stats, err := gitproto.UploadPack(ctx, gr.Storer, r, w, stderr)
+	who := "anonymous"
+	if id != nil {
+		who = id.Key.Name()
+	}
+	// Fetches go to the process log only; they aren't accounting events (§7.1).
+	s.Log.Info("fetch", "repo", name, "who", who, "wants", stats.Wants, "commons", stats.Commons, "objects", stats.Objects, "err", err)
+	return err
+}
+
+// ReceivePack serves a push to the named repo, creating it if it doesn't
+// exist (§7.2).
+func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r io.Reader, w, stderr io.Writer) error {
+	meta, err := s.Repos.Get(name)
+	exists := err == nil
+	if err != nil && !errors.Is(err, repo.ErrNotFound) {
+		return err
+	}
+
+	// 1. Repo-level authorization happens before refs are even advertised,
+	//    so a refused pusher never uploads a pack.
+	if exists {
+		if err := s.authorizeRepo(meta, id, stderr); err != nil {
+			s.Log.Info("push denied", "repo", name, "who", id.Key.Name(), "err", err)
+			return err
+		}
+	}
+
+	// 2. Advertise. A repo that doesn't exist yet looks empty.
+	var st storer.Storer = memory.NewStorage()
+	if exists {
+		gr, err := s.Repos.Open(name)
+		if err != nil {
+			return err
+		}
+		st = gr.Storer
+	}
+	sess := gitproto.NewReceiveSession(r, w, stderr)
+	if err := sess.Advertise(st); err != nil {
+		return err
+	}
+	cmds, err := sess.ReadCommands()
+	if err != nil || len(cmds) == 0 {
+		return err // nil when there was nothing to push
+	}
+
+	// 3. Per-ref rules.
+	head := headTarget(st)
+	rejected := make([]string, len(cmds))
+	anyAllowed := false
+	for i, c := range cmds {
+		rejected[i] = checkRef(c, id, head)
+		if rejected[i] == "" {
+			anyAllowed = true
+		}
+	}
+	if !anyAllowed {
+		if sess.PackExpected() {
+			if err := sess.DiscardPack(ctx); err != nil {
+				return err
+			}
+		}
+		return sess.Report(sess.UpdateRefs(st, rejected), nil)
+	}
+
+	// 4. Auto-create (§7.2 step 4). Two first pushes can race here; the loser
+	//    just uses the repo the winner made.
+	created := false
+	if !exists {
+		unlock := s.Repos.Lock(name)
+		_, err := s.Repos.CreateLocked(name, repo.CreateOptions{})
+		unlock()
+		switch {
+		case err == nil:
+			created = true
+		case errors.Is(err, repo.ErrExists):
+		default:
+			return err
+		}
+		gr, err := s.Repos.Open(name)
+		if err != nil {
+			return err
+		}
+		st = gr.Storer
+		head = headTarget(st)
+	}
+
+	// 5. Objects.
+	var unpackErr error
+	if sess.PackExpected() {
+		unpackErr = sess.ReadPack(ctx, st)
+	}
+	if unpackErr != nil {
+		for i := range rejected {
+			if rejected[i] == "" {
+				rejected[i] = "unpacker error"
+			}
+		}
+	} else {
+		for i, c := range cmds {
+			if rejected[i] == "" && !c.IsDelete() {
+				rejected[i] = checkObject(st, c)
+			}
+		}
+	}
+
+	// 6. Refs, under the repo lock so concurrent pushes serialize here.
+	unlock := s.Repos.Lock(name)
+	results := sess.UpdateRefs(st, rejected)
+	var updates []events.RefUpdate
+	for _, res := range results {
+		if res.OK() {
+			updates = append(updates, events.RefUpdate{
+				Ref:  res.Name.String(),
+				Old:  res.Old.String(),
+				New:  res.New.String(),
+				Kind: kindOf(ctx, st, res.Command),
+			})
+		}
+	}
+	if len(updates) > 0 {
+		if err := s.fixHEAD(name, st, results); err != nil {
+			s.Log.Warn("could not set HEAD", "repo", name, "err", err)
+		}
+		if _, err := s.Repos.BumpRefGen(name); err != nil {
+			s.Log.Warn("could not bump refgen", "repo", name, "err", err)
+		}
+	} else if created {
+		// Nothing landed: don't leave an empty repo behind.
+		if removed, err := s.Repos.RemoveIfEmptyLocked(name); err != nil {
+			s.Log.Warn("could not roll back auto-created repo", "repo", name, "err", err)
+		} else if removed {
+			created = false
+		}
+	}
+	unlock()
+
+	if created {
+		sess.Message(fmt.Sprintf("Created repository %s", name))
+	}
+	for _, res := range results {
+		if !res.OK() {
+			s.Log.Info("ref rejected", "repo", name, "who", id.Key.Name(), "ref", res.Name, "reason", res.Err)
+		}
+	}
+	reportErr := sess.Report(results, unpackErr)
+
+	// 7. Events, after the client has its answer.
+	if created {
+		s.publish(events.TypeRepoCreate, name, id, events.ChangeData{Note: "created by push"})
+	}
+	if len(updates) > 0 {
+		s.publish(events.TypePush, name, id, events.PushData{Created: created, Commands: updates})
+		s.Log.Info("push", "repo", name, "who", id.Key.Name(), "refs", len(updates), "created", created)
+	}
+	return reportErr
+}
+
+func (s *Service) publish(typ, name string, id Identity, data any) {
+	ev, err := events.New(typ, name, id.actor(), data)
+	if err != nil {
+		s.Log.Error("build event", "type", typ, "err", err)
+		return
+	}
+	if _, err := s.Bus.Publish(ev); err != nil {
+		s.Log.Error("publish event", "type", typ, "repo", name, "err", err)
+	}
+}
+
+// authorizeRepo applies the repo-level rules of §8 to an existing repo.
+func (s *Service) authorizeRepo(meta repo.Meta, id Identity, stderr io.Writer) error {
+	if meta.Mirror {
+		return denied(stderr, "%s is a mirror; mirror repositories are read-only", meta.Name)
+	}
+	if id.Admin {
+		return nil
+	}
+	if meta.Locked {
+		return denied(stderr, "%s is locked; pushes are disabled", meta.Name)
+	}
+	pk, err := s.pushKeys(meta.Name)
+	if err != nil {
+		// Fail closed: a broken .push-keys must not open the repo to everyone.
+		s.Log.Warn("unreadable .push-keys; only admins can push", "repo", meta.Name, "err", err)
+		return denied(stderr, "%s has a %s file that can't be read (%v); only admins can push", meta.Name, PushKeysFile, err)
+	}
+	if pk != nil && !pk.Has(id.Key.Fingerprint) {
+		return denied(stderr, "your key is not listed in %s's %s", meta.Name, PushKeysFile)
+	}
+	return nil
+}
+
+// pushKeys reads .push-keys from the repo's default branch as it is now,
+// before the push (§8). It returns nil, nil if there is no such file (or no
+// default branch yet).
+func (s *Service) pushKeys(name string) (*keys.Set, error) {
+	gr, err := s.Repos.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	_, h, ok := resolveHEAD(gr.Storer)
+	if !ok {
+		return nil, nil
+	}
+	c, err := object.GetCommit(gr.Storer, h)
+	if err != nil {
+		return nil, err
+	}
+	tree, err := c.Tree()
+	if err != nil {
+		return nil, err
+	}
+	f, err := tree.File(PushKeysFile)
+	if errors.Is(err, object.ErrFileNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	content, err := f.Contents()
+	if err != nil {
+		return nil, err
+	}
+	ks, err := keys.Parse([]byte(content))
+	if err != nil {
+		return nil, err
+	}
+	return keys.NewSet(ks), nil
+}
+
+// checkRef applies the per-ref rules of §7.2 and returns a rejection reason,
+// or "".
+func checkRef(c gitproto.Command, id Identity, head plumbing.ReferenceName) string {
+	if !gitproto.IsVisibleRef(c.Name) {
+		return "only refs/heads/* and refs/tags/* can be pushed"
+	}
+	if err := c.Name.Validate(); err != nil {
+		return "invalid ref name"
+	}
+	if strings.Contains(c.Name.String(), "\x00") {
+		return "invalid ref name"
+	}
+	if c.IsDelete() && c.Name == head && !id.Admin {
+		return "refusing to delete the default branch"
+	}
+	return ""
+}
+
+// checkObject verifies, after the pack is stored, that a branch points at a
+// commit.
+func checkObject(st storer.EncodedObjectStorer, c gitproto.Command) string {
+	obj, err := st.EncodedObject(plumbing.AnyObject, c.New)
+	if err != nil {
+		return "missing object " + c.New.String()
+	}
+	if c.Name.IsBranch() && obj.Type() != plumbing.CommitObject {
+		return "branches must point at commits"
+	}
+	return ""
+}
+
+// kindOf classifies a successful update (§7.2 step 7).
+func kindOf(ctx context.Context, st storer.EncodedObjectStorer, c gitproto.Command) string {
+	switch {
+	case c.IsCreate():
+		return events.KindCreate
+	case c.IsDelete():
+		return events.KindDelete
+	case c.Name.IsTag():
+		return events.KindForce // a tag that moves has been rewritten
+	}
+	ok, known := gitproto.IsAncestor(ctx, st, c.Old, c.New)
+	switch {
+	case !known:
+		return events.KindForceMaybe
+	case ok:
+		return events.KindFastForward
+	default:
+		return events.KindForce
+	}
+}
+
+// fixHEAD points HEAD at a branch if it is unborn and this push created
+// branches: main first, then master, then the first one pushed (§7.2 step 6).
+func (s *Service) fixHEAD(name string, st storer.ReferenceStorer, results []gitproto.Result) error {
+	if _, _, ok := resolveHEAD(st); ok {
+		return nil
+	}
+	var pick plumbing.ReferenceName
+	for _, r := range results {
+		if !r.OK() || !r.IsCreate() || !r.Name.IsBranch() {
+			continue
+		}
+		switch {
+		case r.Name == "refs/heads/main":
+			pick = r.Name
+		case r.Name == "refs/heads/master" && pick != "refs/heads/main":
+			pick = r.Name
+		case pick == "":
+			pick = r.Name
+		}
+	}
+	if pick == "" {
+		return nil
+	}
+	return s.Repos.SetHEAD(name, pick.Short())
+}
+
+// headTarget is the branch HEAD points at, whether or not it exists yet.
+func headTarget(st storer.ReferenceStorer) plumbing.ReferenceName {
+	ref, err := st.Reference(plumbing.HEAD)
+	if err != nil || ref.Type() != plumbing.SymbolicReference {
+		return ""
+	}
+	return ref.Target()
+}
+
+// resolveHEAD returns HEAD's target and hash if the target exists.
+func resolveHEAD(st storer.ReferenceStorer) (plumbing.ReferenceName, plumbing.Hash, bool) {
+	t := headTarget(st)
+	if t == "" {
+		return "", plumbing.ZeroHash, false
+	}
+	ref, err := st.Reference(t)
+	if err != nil || ref.Type() != plumbing.HashReference {
+		return "", plumbing.ZeroHash, false
+	}
+	return t, ref.Hash(), true
+}
