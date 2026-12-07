@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"charm.land/log/v2"
@@ -381,17 +382,11 @@ func setRaw(txn *badger.Txn, key, val []byte, ttl time.Duration) error {
 }
 
 // badgerLogger adapts charm log to Badger's Logger interface. Badger is chatty
-// at info level, so its info messages are logged at debug.
+// at info level, so its info messages are logged at debug. Its formats end in
+// a newline, which charm log adds itself.
 type badgerLogger struct{ l *log.Logger }
 
-func (b badgerLogger) Errorf(f string, a ...any)   { b.l.Errorf(trimNL(f), a...) }
-func (b badgerLogger) Warningf(f string, a ...any) { b.l.Warnf(trimNL(f), a...) }
-func (b badgerLogger) Infof(f string, a ...any)    { b.l.Debugf(trimNL(f), a...) }
-func (b badgerLogger) Debugf(f string, a ...any)   { b.l.Debugf(trimNL(f), a...) }
-
-func trimNL(s string) string {
-	for len(s) > 0 && s[len(s)-1] == '\n' {
-		s = s[:len(s)-1]
-	}
-	return s
-}
+func (b badgerLogger) Errorf(f string, a ...any)   { b.l.Errorf(strings.TrimRight(f, "\n"), a...) }
+func (b badgerLogger) Warningf(f string, a ...any) { b.l.Warnf(strings.TrimRight(f, "\n"), a...) }
+func (b badgerLogger) Infof(f string, a ...any)    { b.l.Debugf(strings.TrimRight(f, "\n"), a...) }
+func (b badgerLogger) Debugf(f string, a ...any)   { b.l.Debugf(strings.TrimRight(f, "\n"), a...) }
