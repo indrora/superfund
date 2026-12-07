@@ -212,9 +212,11 @@ hooks user/group that cannot be applied on Unix (§9.4). Reject secrets written 
 `token =` key does not exist on purpose).
 
 **Reload:** SIGHUP on Unix and `functl config reload` everywhere. These reload hot: admin
-keys, mirrors (add/remove/cadence), hook defaults, log retention, search settings. Listener
-addresses, TLS, `repos.root` and `repos.keyfile` need a restart, and a reload that changes them
-logs a warning and keeps the old values.
+keys, mirrors (add/remove/cadence), `run_hooks` and the hook timeout/output defaults, log
+retention, search debounce and ref limit, the archive cache size. Listener addresses, TLS,
+`trusted_proxies`, `repos.root`, `repos.keyfile`, and the settings a service reads only when
+it starts (`hooks.user`/`hooks.group`, `hooks.workers`, `search.workers`) need a restart. A
+reload that changes them logs a warning and keeps the old values (`config.RestartRequired`).
 
 ### 4.1 `functl` editing `config.toml`
 

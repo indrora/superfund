@@ -184,4 +184,29 @@ func TestRestartRequired(t *testing.T) {
 	if got != "server.ssh.host/port;server.http TLS settings" {
 		t.Errorf("got %q", got)
 	}
+
+	// Settings read only when a service starts must be reported too, or a
+	// reload that changes them silently does nothing.
+	c := Default()
+	c.Server.HTTP.TrustedProxies = []string{"10.0.0.0/8"}
+	c.Server.Hooks.Group = "staff"
+	c.Server.Hooks.Workers = 8
+	c.Search.Workers = 4
+	got = strings.Join(c.RestartRequired(a), ";")
+	want := "server.http.trusted_proxies;server.hooks.user/group;server.hooks.workers;search.workers"
+	if got != want {
+		t.Errorf("startup-only settings: got %q, want %q", got, want)
+	}
+
+	// Settings that do reload hot are not listed.
+	d := Default()
+	d.Server.Hooks.RunHooks = true
+	d.Server.Hooks.Timeout = Duration(5e9)
+	d.Search.Debounce = Duration(1e9)
+	d.Search.MaxRefsPerRepo = 3
+	d.Log.Retention = 0
+	d.Cache.ArchiveMax = 1
+	if got := d.RestartRequired(a); len(got) != 0 {
+		t.Errorf("hot settings: got %v, want none", got)
+	}
 }
