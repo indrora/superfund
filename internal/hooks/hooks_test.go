@@ -440,8 +440,9 @@ func TestHookTimeout(t *testing.T) {
 		t.Errorf("output before the kill was lost: %q", d.Output)
 	}
 	// The whole tree (ping/sleep included) died, so Wait didn't hang on
-	// its output pipe.
-	if took := time.Since(start); took > 15*time.Second {
+	// its output pipe. Had only the leader died, Wait would have waited
+	// waitDelay for the pipe before giving up, so stay well under it.
+	if took := time.Since(start); took > time.Second+waitDelay/2 {
 		t.Errorf("timeout took %s", took)
 	}
 }
@@ -530,7 +531,8 @@ func runThenStop(t *testing.T, workers int, pushes []string) (ran, skipped int) 
 	time.Sleep(300 * time.Millisecond) // let the process start
 	start := time.Now()
 	f.stop()
-	if took := time.Since(start); took > 15*time.Second {
+	// As in TestHookTimeout: under waitDelay, or the tree wasn't killed.
+	if took := time.Since(start); took > waitDelay/2 {
 		t.Errorf("shutdown took %v; the hook wasn't killed", took)
 	}
 
