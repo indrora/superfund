@@ -645,14 +645,14 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 			return
 		}
 		data.All = c.Query("all") == "1"
-		tips := []plumbing.Hash{page.Rev.Commit.Hash}
+		view, tips := graphView(page.Rev), []plumbing.Hash{page.Rev.Commit.Hash}
 		if data.All {
 			if all := tipsOf(branches, tags); len(all) > 0 {
-				tips = all
+				view, tips = graphViewAll, all
 			}
 		}
 		data.Graph = true
-		data.Rows, data.More, err = graphPageDirect(c.Request.Context(), r.Storer, tips, skip, commitsPerPage)
+		data.Rows, data.More, err = s.graphPage(c.Request.Context(), r, name, view, tips, skip, commitsPerPage)
 		labels := refLabels(branches, tags)
 		for i := range data.Rows {
 			data.Rows[i].Refs = labels[data.Rows[i].Commit.Hash.String()]
