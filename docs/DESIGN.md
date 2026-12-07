@@ -887,11 +887,32 @@ Gin's router may not accept `:name` and `:name.git` / `:name.bundle` as siblings
 - **Lanes** are assigned from the first commit, even on later pages, so lines join up
   across pages. A parent that another lane is already waiting for joins that lane at once.
   Freed lanes are reused, and lanes keep their colour.
-- Each row is a small inline SVG (34px, matching the CSS row height). Colours come from
-  classes `.g0`–`.g7`, so there's no JavaScript and the CSP needs no inline styles. Merge
-  commits get a hollow node. Very wide graphs are clipped at 30rem.
-- Cost is the walk itself: page *p* reads about `50p + 500` commits, which the existing
-  `maxCommitsSkip` limit bounds.
+- **Index.** Each view's layout is computed once and kept in Badger: views are "all", one
+  per ref (`ref:<full name>`) and one per bare commit (`?h=<sha>`, immutable). Keys:
+  `cache/c/<repo>/graphmeta/<view id>` (tips, row count, generation) and
+  `cache/c/<repo>/graph/<view id>/<gen>/<chunk>`, 1000 rows per chunk numbered up from the
+  oldest row, all with a 7-day TTL (refreshed on every write). A build lays out
+  `maxCommitsSkip + 50` rows (+500 for the date-order margin); a page is a chunk read plus
+  50 commit lookups.
+- **Updates.** Pushes (and mirror syncs, restores) refresh the repo's cached views in the
+  background; a page that finds its view's tips changed does the same, so missed events
+  and restarts cost only the first view. If every old tip is still a tip or a parent of a
+  new commit, the new commits are laid out on their own and put **above** the old rows; a
+  line into an old commit runs down a lane free in the rows it crosses, and only the rows
+  it touches (usually just the top chunk) are rewritten. Otherwise — force push, deleted
+  ref, more than 5000 new commits — the view is rebuilt under a new generation. New
+  commits always sort above old rows, like `--topo-order`; a fresh build would interleave a
+  late-merged branch by date. One build runs per view; a page waits up to 3 s for it, then
+  lays out just its own rows directly (also the fallback when the store is missing or an
+  entry is corrupt, which is dropped).
+- **Drawing.** Each row is sent as a short string, e.g. `1.2m i1.2 o1.2 o2.5 p0.0` (node in
+  lane 1, colour 2, a merge; a line in from the top of lane 1, lines out to lanes 1 and 2,
+  lane 0 passing by). The `<sf-graph>` web component turns it into an `<svg>` of `<use>`s
+  of eight fragments defined once in the page (vertical, half verticals, S-curves in and
+  out, node, merge node, stub); CSS places them from `--x`/`--d` custom properties set
+  through the CSSOM, so the CSP needs no inline styles. Colours are `.g0`–`.g7`. Rows are
+  34px and lines overdraw by 1px so rows join. Without JavaScript the list still works,
+  just without the graph. Very wide graphs are clipped at 30rem.
 
 ### 14.5 Signed commits
 
