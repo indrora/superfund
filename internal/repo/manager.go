@@ -21,6 +21,7 @@ import (
 	"charm.land/log/v2"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/indrora/superfund/internal/kmutex"
 	"github.com/indrora/superfund/internal/names"
 	"github.com/indrora/superfund/internal/store"
@@ -470,6 +471,39 @@ func (m *Manager) PurgeExpired(retention time.Duration) ([]TrashEntry, error) {
 		purged = append(purged, e)
 	}
 	return purged, errors.Join(errs...)
+}
+
+// RemoveIfEmptyLocked permanently removes a repo that has no refs, for
+// rolling back an auto-create whose first push failed. It does nothing (and
+// returns false) if the repo has any ref. The caller must hold Lock(name).
+func (m *Manager) RemoveIfEmptyLocked(name string) (bool, error) {
+	r, err := m.Open(name)
+	if err != nil {
+		return false, err
+	}
+	iter, err := r.Storer.IterReferences()
+	if err != nil {
+		return false, err
+	}
+	hasRefs := false
+	_ = iter.ForEach(func(ref *plumbing.Reference) error {
+		if ref.Name() != plumbing.HEAD {
+			hasRefs = true
+			return storer.ErrStop
+		}
+		return nil
+	})
+	if hasRefs {
+		return false, nil
+	}
+	if err := m.st.Delete(store.KeyRepoMeta(name)); err != nil {
+		return false, err
+	}
+	if err := os.RemoveAll(m.Path(name)); err != nil {
+		return false, fmt.Errorf("repo %s: remove: %w", name, err)
+	}
+	_, _ = m.BumpRefGen(name)
+	return true, nil
 }
 
 func (m *Manager) dropCache(name string) {
