@@ -175,7 +175,8 @@ table.list td.name { white-space: nowrap; font-weight: 500; }
 table.list td.msg { width: 100%; color: var(--muted); }
 table.list td.msg a { color: var(--muted); }
 table.list td.msg a:hover { color: var(--link); }
-table.list td.when, table.list td.who { white-space: nowrap; }
+table.list td.when, table.list td.who, table.list th.when { white-space: nowrap; }
+table.list td.desc { width: 100%; }
 table.repos { border: 1px solid var(--line); border-radius: var(--radius-3); border-collapse: separate; border-spacing: 0; overflow: hidden; }
 table.repos td.muted { width: 100%; }
 
