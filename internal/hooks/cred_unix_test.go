@@ -45,8 +45,7 @@ func TestPrivilegeDrop(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	f := newFixture(t)
-	f.cfg.Server.Hooks.User, f.cfg.Server.Hooks.Group = "nobody", ""
+	f := newFixture(t, func(c *config.Config) { c.Server.Hooks.User, c.Server.Hooks.Group = "nobody", "" })
 	// The hooks user must be able to reach the checkout under root/tmp.
 	if err := os.Chmod(f.repos.Root(), 0o755); err != nil {
 		t.Fatal(err)
