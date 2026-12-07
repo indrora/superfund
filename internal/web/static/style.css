@@ -33,7 +33,7 @@ body {
 
 a { color: var(--link); text-decoration: none; }
 a:hover { text-decoration: underline; }
-code, pre, .hash, .code, .diff, input[readonly] { font-family: var(--mono); font-size: 12.5px; }
+code, pre, .hash, .code, .diff, input[readonly] { font-family: var(--mono); font-size: 12.5px; tab-size: 4; }
 
 .wrap { max-width: 1200px; margin: 0 auto; padding: 0 var(--size-4); }
 .muted { color: var(--muted); }
