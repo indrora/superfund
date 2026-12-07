@@ -55,6 +55,12 @@ func (d *draining) start(name string) (done func()) {
 	}
 }
 
+// Draining reports whether a delete, rename or removal of repo name is
+// waiting for its readers to close (renameDir). Long readers (an index
+// build) poll it and give up early, so the move doesn't time out with
+// ErrInUse behind them.
+func (m *Manager) Draining(name string) bool { return m.drain.active(name) }
+
 func (d *draining) active(name string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()

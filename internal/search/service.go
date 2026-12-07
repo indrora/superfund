@@ -353,8 +353,18 @@ func (s *Service) IndexRepo(ctx context.Context, name string, force bool) error 
 
 	ctx, cancel := context.WithTimeout(ctx, indexTimeout)
 	defer cancel()
+	// The build keeps the repo's pack files open for as long as it runs (up
+	// to indexTimeout). On Windows that blocks deleting or renaming the
+	// repo, so give way to one: the move goes through, and the deferred
+	// check above drops the index if the repo is gone.
+	ctx, giveWay := context.WithCancelCause(ctx)
+	defer giveWay(nil)
+	go s.giveWayToMoves(ctx, name, giveWay)
 	start := time.Now()
 	docs, err := buildIndex(ctx, s.opts.Dir, name, r, refs)
+	if cause := context.Cause(ctx); err != nil && errors.Is(cause, repo.ErrInUse) {
+		err = cause // say why, not just "context canceled"
+	}
 	st := State{Refs: map[string]string{}, Head: headOf(refs), Docs: docs, IndexedAt: time.Now().UTC(),
 		Took: time.Since(start).Round(time.Millisecond).String(), Truncated: dropped}
 	for _, ref := range refs {
@@ -371,6 +381,29 @@ func (s *Service) IndexRepo(ctx context.Context, name string, force bool) error 
 		s.log.Warn("search: ref cap reached; some refs aren't searchable", "repo", name, "left_out", dropped)
 	}
 	return nil
+}
+
+// drainPoll is how often a build checks whether a move is waiting for it;
+// well under repo.DefaultBusyWait.
+const drainPoll = 100 * time.Millisecond
+
+// giveWayToMoves cancels a build of repo name (through cancel, with
+// repo.ErrInUse as the cause) as soon as a delete or rename of it is waiting
+// for readers to close. It returns when ctx is done.
+func (s *Service) giveWayToMoves(ctx context.Context, name string, cancel context.CancelCauseFunc) {
+	t := time.NewTicker(drainPoll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if s.opts.Repos.Draining(name) {
+				cancel(fmt.Errorf("%w: %s is being moved; index build abandoned", repo.ErrInUse, name))
+				return
+			}
+		}
+	}
 }
 
 func (s *Service) saveState(name string, st State) {
