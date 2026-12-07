@@ -83,6 +83,11 @@ func TestRemoveMirrorText(t *testing.T) {
 	if _, err := RemoveMirrorText([]byte(inline), "x"); !errors.Is(err, ErrEditByHand) {
 		t.Errorf("inline mirror: %v", err)
 	}
+	// So is a block whose name can't be told for sure.
+	twice := "[[repos.mirror]]\nname = \"x\"\nname = \"y\"\nupstream = \"https://e.com/x\"\n"
+	if _, err := RemoveMirrorText([]byte(twice), "x"); !errors.Is(err, ErrEditByHand) {
+		t.Errorf("two name lines: %v", err)
+	}
 }
 
 func TestAppendMirrorText(t *testing.T) {
