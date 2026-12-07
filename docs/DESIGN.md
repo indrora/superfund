@@ -475,8 +475,21 @@ then `.superfund/post-push` through `sh.exe` if one is on `PATH` (Git for Window
 - The indexer subscribes to `push` and `mirror.sync` events and enqueues the repo name.
 - A **debounce** of `search.debounce` (default 30s) starts from the latest enqueue, so a
   burst of pushes produces one run. Workers are limited to `search.workers`.
-- It uses zoekt's `gitindex` package, which reads through go-git. Ctags is turned off, so
-  no `universal-ctags` dependency is needed. Shards go to `root/index/`.
+- ~~It uses zoekt's `gitindex` package~~ **Changed in M5:** the pinned zoekt's `gitindex`
+  shells out to the `git` binary (`cat-file`, `rev-parse`), which Superfund doesn't need at
+  runtime. Instead, `internal/search` walks each selected ref's tree with go-git and feeds
+  zoekt's `index.Builder` directly. The same blob at the same path in several refs becomes
+  one document listing all of them. Ctags is off, so no `universal-ctags` is needed. Shards
+  go to `root/index/`.
+- **Shard names:** each build writes `<repo>@<ulid>_v16.NNNNN.zoekt` (zoekt escapes `@` to
+  `%40`) and then deletes the previous generation. zoekt would normally rename the new
+  shard over the old one, but on Windows the searcher keeps loaded shards memory-mapped and
+  a mapped file can't be replaced. `@` can't appear in repo names, so prefixes never clash.
+- A run is skipped when the selected refs and their tips equal `index/<name>/state`, so the
+  startup catch-up (every repo is checked) is cheap. Runs for one repo are serialized.
+- Events: `push`, `mirror.sync`, `repo.create`, `repo.restore` and `repo.set` enqueue (debounced);
+  `repo.delete` drops shards and state; `repo.rename` drops the old name and forces a run
+  for the new one.
 - Ref selection (§10.3) is recomputed on every run. `index/<name>/state` records what was
   indexed.
 - Deleting a repo (trash) removes its shards. A repo that changes visibility does not need
@@ -497,6 +510,10 @@ then `.superfund/post-push` through `sh.exe` if one is on `PATH` (Git for Window
   `blob?h=<ref>#L<n>`.
 - Hard limits on time (5s) and match count protect the box. There are no per-IP limits in
   v1.
+- **As implemented:** global search excludes unlisted repos with a `RepoSet`, not a regexp.
+  Results show at most 50 files and 5 chunks per file, with one line of context. Query syntax
+  errors are a 400 with zoekt's message. zoekt's `log/slog` output goes through charm log at
+  warn level.
 
 ### 10.3 The 64-ref cap
 
@@ -746,13 +763,13 @@ functl log [<repo>] [--since 24h] [--type push|repo.] [-n 50] [--before ID]
 functl status
 functl config reload                        # the only way to reload on Windows
 functl cache flush [<repo>]
+functl reindex [<repo>]                     # M5: forced run; all repos if none given
 ```
 
 Planned, and not listed in `functl help` until they exist:
 
 ```
 functl mirror list|add|del|sync|convert …   # M6
-functl reindex [<repo>]                     # M5
 functl gc [<repo>]                          # M8
 ```
 
