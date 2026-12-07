@@ -147,26 +147,44 @@ func TestBus(t *testing.T) {
 	fast := b.Subscribe("fast", 10)
 	slow := b.Subscribe("slow", 1)
 
-	for range 3 {
-		if _, err := b.Publish(mustNew(t, TypePush, "r", nil)); err != nil {
+	for _, repo := range []string{"r", "r", "q"} {
+		if _, err := b.Publish(mustNew(t, TypePush, repo, nil)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(fast) != 3 || len(slow) != 1 {
-		t.Fatalf("fast=%d slow=%d", len(fast), len(slow))
+	if len(fast.C) != 3 || len(slow.C) != 1 {
+		t.Fatalf("fast=%d slow=%d", len(fast.C), len(slow.C))
 	}
-	if ev := <-fast; ev.ID == "" {
+	if ev := <-fast.C; ev.ID == "" {
 		t.Fatal("delivered event has no ID")
 	}
-	if evs, _, _ := l.List(Query{Repo: "r"}); len(evs) != 3 {
-		t.Fatalf("recorded %d, want 3 even though slow dropped", len(evs))
+	// The slow subscriber is told what it missed, once per type/repo.
+	select {
+	case <-fast.Missed:
+		t.Error("fast subscriber told it missed events")
+	default:
+	}
+	select {
+	case <-slow.Missed:
+	default:
+		t.Fatal("slow subscriber not told it missed events")
+	}
+	got := slow.TakeMissed()
+	if len(got) != 2 || got[0].Repo != "q" || got[1].Repo != "r" || got[0].Type != TypePush {
+		t.Fatalf("missed = %+v, want push to q and r", got)
+	}
+	if again := slow.TakeMissed(); len(again) != 0 {
+		t.Fatalf("missed not forgotten: %+v", again)
+	}
+	if evs, _, _ := l.List(Query{Repo: "r"}); len(evs) != 2 {
+		t.Fatalf("recorded %d for r, want 2 even though slow dropped", len(evs))
 	}
 
 	b.Close()
 	if _, err := b.Publish(mustNew(t, TypePush, "r", nil)); !errors.Is(err, ErrClosed) {
 		t.Fatalf("after close: %v", err)
 	}
-	for range fast {
+	for range fast.C {
 	}
 
 	// A recorder failure is reported, but subscribers still get the event.
@@ -175,7 +193,7 @@ func TestBus(t *testing.T) {
 	if _, err := b2.Publish(mustNew(t, TypePush, "r", nil)); err == nil {
 		t.Fatal("want record error")
 	}
-	if len(ch) != 1 {
+	if len(ch.C) != 1 {
 		t.Fatal("event not delivered after record failure")
 	}
 }

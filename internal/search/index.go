@@ -37,12 +37,16 @@ const maxFileSize = 2 << 20
 
 // State is what was last indexed for a repo, stored at index/<name>/state.
 type State struct {
-	Refs      map[string]string `json:"refs"` // zoekt branch name → commit
-	Docs      int               `json:"docs"`
-	IndexedAt time.Time         `json:"indexed_at"`
-	Took      string            `json:"took,omitempty"`
-	Error     string            `json:"error,omitempty"`
-	Truncated int               `json:"truncated,omitempty"` // refs left out by the cap
+	Refs map[string]string `json:"refs"` // zoekt branch name → commit
+	// Head is the first ref indexed (the HEAD branch, if it exists).
+	// set-head changes it without moving any ref, and results list it
+	// first, so it is part of "nothing changed".
+	Head      string    `json:"head,omitempty"`
+	Docs      int       `json:"docs"`
+	IndexedAt time.Time `json:"indexed_at"`
+	Took      string    `json:"took,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	Truncated int       `json:"truncated,omitempty"` // refs left out by the cap
 }
 
 // selectedRef is a ref chosen for indexing.
@@ -135,6 +139,9 @@ type docKey struct {
 	path string
 	blob plumbing.Hash
 }
+
+// buildIndex is build; tests replace it to act in the middle of a build.
+var buildIndex = build
 
 // build indexes refs of the repo at dir into indexDir as repository name.
 //
@@ -257,11 +264,46 @@ func removeShards(indexDir, name, keep string) error {
 		if kept != "" && strings.HasPrefix(f, kept) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(indexDir, f)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeFile(filepath.Join(indexDir, f)); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// removeFile deletes path, retrying briefly: on Windows a shard can't be
+// deleted while the searcher is opening it to load, which it does right
+// after a build. A missing file is not an error.
+func removeFile(path string) error {
+	var err error
+	for i := range 5 {
+		if err = os.Remove(path); err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+	}
+	return err
+}
+
+// indexedRepos returns the names of repos with shards in indexDir (never
+// nil). Only shards named by shardPrefix count: a legacy "<repo>_v16" name
+// can't be told apart from a repo whose name contains "_v".
+func indexedRepos(indexDir string) (map[string]bool, error) {
+	names := map[string]bool{}
+	entries, err := os.ReadDir(indexDir)
+	if err != nil {
+		return names, err
+	}
+	for _, e := range entries {
+		esc, _, ok := strings.Cut(e.Name(), url.QueryEscape("@"))
+		if e.IsDir() || !ok {
+			continue
+		}
+		if name, err := url.QueryUnescape(esc); err == nil && name != "" {
+			names[name] = true
+		}
+	}
+	return names, nil
 }
 
 // dropShards deletes all of a repo's shards.
@@ -269,7 +311,7 @@ func dropShards(indexDir, name string) error { return removeShards(indexDir, nam
 
 // sameRefs reports whether a previous index covered exactly these refs.
 func sameRefs(st State, refs []selectedRef) bool {
-	if st.Error != "" || len(st.Refs) != len(refs) {
+	if st.Error != "" || len(st.Refs) != len(refs) || st.Head != headOf(refs) {
 		return false
 	}
 	for _, r := range refs {
@@ -278,6 +320,14 @@ func sameRefs(st State, refs []selectedRef) bool {
 		}
 	}
 	return true
+}
+
+// headOf is State.Head for refs.
+func headOf(refs []selectedRef) string {
+	if len(refs) == 0 {
+		return ""
+	}
+	return refs[0].Name
 }
 
 func loadState(s *store.Store, name string) (State, bool) {

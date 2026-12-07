@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 
 	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
 )
@@ -25,6 +27,7 @@ import (
 type fixture struct {
 	svc   *Service
 	repos *repo.Manager
+	st    *store.Store
 	t     *testing.T
 }
 
@@ -55,7 +58,7 @@ func newFixture(t *testing.T) *fixture {
 		runtime.GC()
 		time.Sleep(50 * time.Millisecond)
 	})
-	return &fixture{svc: svc, repos: repos, t: t}
+	return &fixture{svc: svc, repos: repos, st: st, t: t}
 }
 
 // commit writes files into a scratch worktree (one per repo, reused across
@@ -262,5 +265,152 @@ func TestIndexAndSearch(t *testing.T) {
 	f.search(Request{Query: "needle"}, 0)
 	if _, ok := f.svc.State("alpha"); ok {
 		t.Error("state survived Drop")
+	}
+}
+
+// publish puts an event on bus, failing the test on error.
+func publish(t *testing.T, bus *events.Bus, typ, name string, data any) {
+	t.Helper()
+	ev, err := events.New(typ, name, events.SystemActor, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bus.Publish(ev); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// startWorkers runs n index workers until the test ends.
+func (f *fixture) startWorkers(n int) context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() { f.svc.worker(ctx) })
+	}
+	f.t.Cleanup(func() { cancel(); wg.Wait() })
+	return ctx
+}
+
+// waitFor polls cond until it holds, failing the test after a while.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for range 200 {
+		if cond() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestMissedEventsAreMadeUp: when search falls behind and the bus drops a
+// push, a rename and a delete, the index still ends up matching the repos.
+func TestMissedEventsAreMadeUp(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.commit("kept", "main", map[string]string{"k.txt": "needle kept\n"}, t0)
+	f.commit("moved", "main", map[string]string{"m.txt": "needle moved\n"}, t0)
+	f.commit("gone", "main", map[string]string{"g.txt": "needle gone\n"}, t0)
+	for _, n := range []string{"kept", "moved", "gone"} {
+		if err := f.svc.IndexRepo(ctx, n, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.search(Request{Query: "needle"}, 3)
+
+	// A subscriber with room for one event, which nobody reads yet: an
+	// unrelated event fills it, so everything after is dropped.
+	bus := events.NewBus(nil, log.New(io.Discard))
+	t.Cleanup(bus.Close)
+	sub := bus.Subscribe("search", 1)
+	publish(t, bus, events.TypeKeyAdd, "", events.KeyData{Fingerprint: "x"})
+
+	f.commit("kept", "main", map[string]string{"k.txt": "haystack now\n"}, t0.Add(time.Hour))
+	publish(t, bus, events.TypePush, "kept", events.PushData{})
+	if _, err := f.repos.Rename("moved", "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, bus, events.TypeRepoRename, "renamed", events.ChangeData{Before: "moved", After: "renamed"})
+	if _, err := f.repos.Delete("gone", "test"); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, bus, events.TypeRepoDelete, "gone", nil)
+
+	wctx := f.startWorkers(1)
+	go f.svc.listen(wctx, sub)
+
+	waitFor(t, "index to match the repos", func() bool {
+		needles, err := f.svc.Search(ctx, Request{Query: "needle"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hay, err := f.svc.Search(ctx, Request{Query: "haystack"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(needles.Files) == 1 && needles.Files[0].Repo == "renamed" && len(hay.Files) == 1
+	})
+	for _, n := range []string{"moved", "gone"} {
+		if _, ok := f.svc.State(n); ok {
+			t.Errorf("index state for %s survived", n)
+		}
+	}
+}
+
+// TestSetHeadReindexes: changing the default branch moves no ref, but the
+// index lists the HEAD branch first, so it must be rebuilt.
+func TestSetHeadReindexes(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.commit("r", "main", map[string]string{"a.txt": "needle\n"}, t0)
+	f.commit("r", "dev", map[string]string{"b.txt": "other\n"}, t0.Add(time.Hour))
+	if err := f.svc.IndexRepo(ctx, "r", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.search(Request{Query: "needle"}, 1).Files[0].Branches; strings.Join(got, ",") != "main,dev" {
+		t.Fatalf("branches before = %v", got)
+	}
+	if err := f.repos.SetHEAD("r", "dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.IndexRepo(ctx, "r", false); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := f.svc.State("r"); st.Head != "dev" {
+		t.Fatalf("state head = %q after set-head", st.Head)
+	}
+	waitFor(t, "dev listed first", func() bool {
+		res, err := f.svc.Search(ctx, Request{Query: "needle"})
+		return err == nil && len(res.Files) == 1 && strings.Join(res.Files[0].Branches, ",") == "dev,main"
+	})
+}
+
+// TestDeleteDuringBuild: a repo deleted while its index is being built,
+// with the delete handled before the build finishes, keeps no index.
+func TestDeleteDuringBuild(t *testing.T) {
+	f := newFixture(t)
+	f.commit("r", "main", map[string]string{"a.txt": "needle\n"}, t0)
+	orig := buildIndex
+	t.Cleanup(func() { buildIndex = orig })
+	buildIndex = func(ctx context.Context, dir, name string, r *git.Repository, refs []selectedRef) (int, error) {
+		// Removing the metadata is what makes a repo gone. (Delete would
+		// also move the directory, which Windows refuses while the build
+		// has files in it open.)
+		if err := f.st.Delete(store.KeyRepoMeta(name)); err != nil {
+			t.Error(err)
+		}
+		if err := f.svc.Drop(name); err != nil { // what the repo.delete event does
+			t.Error(err)
+		}
+		return orig(ctx, dir, name, r, refs)
+	}
+	if err := f.svc.IndexRepo(context.Background(), "r", false); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := f.svc.State("r"); ok {
+		t.Errorf("state survived: %+v", st)
+	}
+	if names, err := indexedRepos(f.svc.opts.Dir); err != nil || names["r"] {
+		t.Errorf("shards survived: %v %v", names, err)
 	}
 }

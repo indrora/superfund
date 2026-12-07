@@ -38,6 +38,8 @@ const (
 	waitDelay = 5 * time.Second
 	// shuttingDown is the error or skip reason for work stopped by shutdown.
 	shuttingDown = "server shutting down"
+	// droppedEvents is the skip reason for pushes the bus dropped.
+	droppedEvents = "events were dropped: the hook runner fell behind, so hooks for some pushes did not run"
 )
 
 // Options are the service's dependencies.
@@ -120,7 +122,7 @@ func (s *Service) credential(h config.HooksConfig) (*Credential, error) {
 // Run subscribes to the bus and runs hooks until ctx ends. The worker count
 // is read once, at start.
 func (s *Service) Run(ctx context.Context) {
-	ch := s.opts.Bus.Subscribe("hooks", 256)
+	sub := s.opts.Bus.Subscribe("hooks", 256)
 	workers := max(s.opts.Config().Server.Hooks.Workers, 1)
 
 	var wg sync.WaitGroup
@@ -150,11 +152,13 @@ func (s *Service) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case ev, ok := <-ch:
+		case ev, ok := <-sub.C:
 			if !ok {
 				return
 			}
 			s.handle(ev)
+		case <-sub.Missed:
+			s.missed(sub.TakeMissed())
 		}
 	}
 }
@@ -178,6 +182,17 @@ func (s *Service) handle(ev events.Event) {
 			continue
 		}
 		s.enqueue(job{repo: ev.Repo, cmd: c, pusher: ev.Actor, pushID: ev.ID})
+	}
+}
+
+// missed records that hooks didn't run for pushes the bus dropped while we
+// were behind. Which refs they updated is gone with them, so the hooks
+// can't be run now, but the gap must show in each repo's log.
+func (s *Service) missed(evs []events.Event) {
+	for _, ev := range evs {
+		if ev.Type == events.TypePush && ev.Repo != "" && s.enabled(ev.Repo) {
+			s.skip(job{repo: ev.Repo}, "", droppedEvents)
+		}
 	}
 }
 
