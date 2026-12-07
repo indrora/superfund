@@ -214,8 +214,9 @@ func (s *Store) DropPrefix(prefixes ...[]byte) error {
 	return s.db.DropPrefix(prefixes...)
 }
 
-// moveBatch is how many entries MovePrefix moves per transaction, well under
-// Badger's transaction size limits.
+// moveBatch is the most entries MovePrefix moves per transaction. Large
+// values can still make a batch too big for Badger, so MovePrefix halves the
+// batch until it fits.
 const moveBatch = 500
 
 // MovePrefix moves every key under from to the same suffix under to, keeping
@@ -230,7 +231,7 @@ func (s *Store) MovePrefix(from, to []byte) (int, error) {
 		key, val  []byte
 		expiresAt uint64
 	}
-	moved := 0
+	moved, limit := 0, moveBatch
 	for {
 		var batch []kv
 		err := s.db.View(func(txn *badger.Txn) error {
@@ -238,7 +239,7 @@ func (s *Store) MovePrefix(from, to []byte) (int, error) {
 			opts.Prefix = from
 			it := txn.NewIterator(opts)
 			defer it.Close()
-			for it.Seek(from); it.ValidForPrefix(from) && len(batch) < moveBatch; it.Next() {
+			for it.Seek(from); it.ValidForPrefix(from) && len(batch) < limit; it.Next() {
 				item := it.Item()
 				v, err := item.ValueCopy(nil)
 				if err != nil {
@@ -251,20 +252,32 @@ func (s *Store) MovePrefix(from, to []byte) (int, error) {
 		if err != nil || len(batch) == 0 {
 			return moved, err
 		}
-		err = s.Update(func(t *Txn) error {
-			for _, e := range batch {
-				newKey := append(append([]byte{}, to...), e.key[len(from):]...)
-				ent := badger.NewEntry(newKey, e.val)
-				ent.ExpiresAt = e.expiresAt
-				if err := t.txn.SetEntry(ent); err != nil {
-					return err
+		// Each entry's set and delete must land in the same transaction, or
+		// a crash could leave it under both prefixes. So rather than letting
+		// Badger split the work, shrink the batch while it's too big; the
+		// rest is picked up by the next read. A lone entry too big to move
+		// fails with ErrTxnTooBig.
+		for {
+			err = s.Update(func(t *Txn) error {
+				for _, e := range batch {
+					newKey := append(append([]byte{}, to...), e.key[len(from):]...)
+					ent := badger.NewEntry(newKey, e.val)
+					ent.ExpiresAt = e.expiresAt
+					if err := t.txn.SetEntry(ent); err != nil {
+						return err
+					}
+					if err := t.txn.Delete(e.key); err != nil {
+						return err
+					}
 				}
-				if err := t.txn.Delete(e.key); err != nil {
-					return err
-				}
+				return nil
+			})
+			if !errors.Is(err, badger.ErrTxnTooBig) || len(batch) == 1 {
+				break
 			}
-			return nil
-		})
+			batch = batch[:len(batch)/2]
+			limit = len(batch)
+		}
 		if err != nil {
 			return moved, err
 		}
