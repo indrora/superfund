@@ -92,9 +92,6 @@ func (f *fixture) commit(name, branch string, files map[string]string, when time
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := bare.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName(branch), h)); err == nil {
-		// Objects first: fetch them, then the ref above is valid.
-	}
 	_ = bare.DeleteRemote("wt")
 	if _, err := bare.CreateRemote(&gitconfig.RemoteConfig{Name: "wt", URLs: []string{wtDir}}); err != nil {
 		t.Fatal(err)
