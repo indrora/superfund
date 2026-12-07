@@ -228,6 +228,10 @@ func (s *Server) static(c *gin.Context) {
 //	/repo/NAME/snapshot/NAME-REF.zip      snapshot (.zip or .tar.gz)
 //	/repo/NAME.bundle                     git bundle
 func (s *Server) dispatch(c *gin.Context) {
+	// Repos opened by openNamed keep their pack files open (OpenRead):
+	// close them when the request ends, or they stay open until GC and, on
+	// Windows, block renaming or deleting the repository.
+	defer s.releaseRepos(c)
 	rest := strings.TrimPrefix(c.Param("rest"), "/")
 	name, sub, _ := strings.Cut(rest, "/")
 	if strings.HasSuffix(name, ".bundle") && sub == "" {

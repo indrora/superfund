@@ -366,6 +366,22 @@ func TestRaw(t *testing.T) {
 	}
 }
 
+// Pages close the repositories they open: OpenRead keeps pack files open,
+// and on Windows an open file blocks renaming or deleting the repository.
+// (On Unix the rename works either way; there this only checks it runs.)
+func TestPagesReleaseRepos(t *testing.T) {
+	f := newFixture(t)
+	f.repos.SetBusyWait(200 * time.Millisecond)
+	for _, p := range []string{"/repo/demo", "/repo/demo/commits", "/repo/demo/tree/docs", "/repo/demo/blob/main.go", "/repo/demo/raw/page.html"} {
+		if res, _ := f.get(t, p); res.StatusCode != 200 {
+			t.Fatalf("%s: status %d", p, res.StatusCode)
+		}
+	}
+	if _, err := f.repos.Rename("demo", "demo2"); err != nil {
+		t.Fatalf("rename after browsing: %v", err)
+	}
+}
+
 func TestSmartHTTP(t *testing.T) {
 	f := newFixture(t)
 
