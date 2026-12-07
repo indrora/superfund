@@ -9,5 +9,5 @@ import (
 )
 
 // watchReload does nothing where there is no SIGHUP (Windows). Use
-// `functl config reload` instead once it exists (M2).
+// `ssh ... functl config reload` instead.
 func watchReload(context.Context, *app.App) {}

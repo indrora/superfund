@@ -17,6 +17,7 @@ import (
 	"charm.land/log/v2"
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/functl"
 	"github.com/indrora/superfund/internal/githost"
 	"github.com/indrora/superfund/internal/keys"
 	"github.com/indrora/superfund/internal/repo"
@@ -42,6 +43,9 @@ type App struct {
 	Keys   *keys.File
 	Git    *githost.Service
 	SSH    *sshd.Server
+	Functl *functl.Functl
+
+	started time.Time
 
 	cfg    atomic.Pointer[config.Config]
 	admins atomic.Pointer[keys.Set]
@@ -60,7 +64,7 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 	if logger == nil {
 		logger = log.Default()
 	}
-	a = &App{Log: logger}
+	a = &App{Log: logger, started: time.Now()}
 	a.cfg.Store(cfg)
 	defer func() {
 		if err != nil {
@@ -97,12 +101,25 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 	}
 
 	a.Git = &githost.Service{Repos: a.Repos, Bus: a.Bus, Log: logger.WithPrefix("git")}
+	a.Functl = functl.New(functl.Backend{
+		Repos:   a.Repos,
+		Keys:    a.Keys,
+		Admins:  a.Admins,
+		Events:  a.Events,
+		Bus:     a.Bus,
+		Store:   a.Store,
+		Config:  a.Config,
+		Reload:  a.Reload,
+		Started: a.started,
+		Log:     logger.WithPrefix("functl"),
+	})
 	a.SSH, err = sshd.New(sshd.Options{
 		Git:    a.Git,
 		Keys:   func() *keys.Set { return a.Keys.Set() },
 		Admins: a.Admins,
 		Config: a.Config,
 		Log:    logger.WithPrefix("ssh"),
+		Functl: a.Functl.Run,
 	})
 	if err != nil {
 		return nil, err
