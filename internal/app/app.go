@@ -5,9 +5,11 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -23,6 +25,8 @@ import (
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/sshd"
 	"github.com/indrora/superfund/internal/store"
+	"github.com/indrora/superfund/internal/web"
+	"golang.org/x/crypto/acme/autocert"
 )
 
 // Background loop intervals.
@@ -43,6 +47,7 @@ type App struct {
 	Keys   *keys.File
 	Git    *githost.Service
 	SSH    *sshd.Server
+	Web    *web.Server
 	Functl *functl.Functl
 
 	started time.Time
@@ -124,6 +129,17 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 	if err != nil {
 		return nil, err
 	}
+	a.Web, err = web.New(web.Options{
+		Repos:  a.Repos,
+		Git:    a.Git,
+		Events: a.Events,
+		Store:  a.Store,
+		Config: a.Config,
+		Log:    logger.WithPrefix("web"),
+	})
+	if err != nil {
+		return nil, err
+	}
 	logger.Info("ready",
 		"root", cfg.Repos.Root,
 		"keys", a.Keys.Set().Len(),
@@ -198,6 +214,12 @@ func (a *App) Run(ctx context.Context) error {
 		}
 	})
 
+	httpSrv, err := a.startHTTP(cfg)
+	if err != nil {
+		_ = sshL.Close()
+		return err
+	}
+
 	if err := a.Keys.Watch(ctx); err != nil {
 		// Not fatal: `functl config reload` and SIGHUP still reload keys.
 		a.Log.Warn("cannot watch keyfile; edits need a reload to take effect", "err", err)
@@ -208,10 +230,64 @@ func (a *App) Run(ctx context.Context) error {
 	<-ctx.Done()
 	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
+	if err := httpSrv.Shutdown(shutCtx); err != nil {
+		a.Log.Warn("http shutdown", "err", err)
+		_ = httpSrv.Close()
+	}
 	if err := a.SSH.Shutdown(shutCtx); err != nil {
 		a.Log.Warn("ssh shutdown", "err", err)
 	}
 	return nil
+}
+
+// startHTTP binds the web listener and serves it in the background: plain
+// HTTP (normally behind a reverse proxy), TLS from tls_cert/tls_key, or TLS
+// with certificates from Let's Encrypt for autocert_domains (§14.3).
+func (a *App) startHTTP(cfg *config.Config) (*http.Server, error) {
+	hc := cfg.Server.HTTP
+	addr := net.JoinHostPort(hc.Host, fmt.Sprint(hc.Port))
+	srv := &http.Server{
+		Handler:           a.Web.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// No WriteTimeout: clones of big repos legitimately take a while.
+		MaxHeaderBytes: 64 << 10,
+	}
+	mode := "http"
+	switch {
+	case hc.TLSCert != "" && hc.TLSKey != "":
+		cert, err := tls.LoadX509KeyPair(hc.TLSCert, hc.TLSKey)
+		if err != nil {
+			return nil, fmt.Errorf("server.http tls: %w", err)
+		}
+		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+		mode = "https"
+	case len(hc.AutocertDomains) > 0:
+		m := &autocert.Manager{
+			Prompt:     autocert.AcceptTOS,
+			HostPolicy: autocert.HostWhitelist(hc.AutocertDomains...),
+			Cache:      autocert.DirCache(filepath.Join(cfg.Repos.Root, "autocert")),
+		}
+		// TLS-ALPN-01 challenges are answered on this same listener, so no
+		// port 80 is needed.
+		srv.TLSConfig = m.TLSConfig()
+		srv.TLSConfig.MinVersion = tls.VersionTLS12
+		mode = "https (autocert)"
+	}
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("http listen: %w", err)
+	}
+	if srv.TLSConfig != nil {
+		l = tls.NewListener(l, srv.TLSConfig)
+	}
+	a.Log.Info("web listening", "addr", l.Addr().String(), "mode", mode)
+	a.goLoop(func() {
+		if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			a.Log.Error("http server stopped", "err", err)
+		}
+	})
+	return srv, nil
 }
 
 func (a *App) goLoop(fn func()) {
