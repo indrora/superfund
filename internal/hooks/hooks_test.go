@@ -249,7 +249,10 @@ type fixture struct {
 	stop  func() // cancels Run's context and waits for it to return
 }
 
-func newFixture(t *testing.T) *fixture {
+// newFixture starts the service. setup edits the config before New and Run
+// see it: the service reads some settings (workers, hooks user) only at
+// start, and editing them afterwards would race with Run.
+func newFixture(t *testing.T, setup ...func(*config.Config)) *fixture {
 	t.Helper()
 	logger := log.New(io.Discard)
 	st, err := store.Open("", logger)
@@ -268,6 +271,9 @@ func newFixture(t *testing.T) *fixture {
 	cfg.Server.Hooks.User, cfg.Server.Hooks.Group = "", "" // run as ourselves
 	cfg.Server.Hooks.Timeout = config.Duration(20 * time.Second)
 	cfg.Server.Hooks.MaxOutput = 4096
+	for _, fn := range setup {
+		fn(cfg)
+	}
 	f := &fixture{t: t, repos: repos, bus: bus, evs: bus.Subscribe("test", 64), cfg: cfg}
 
 	svc, err := New(Options{Repos: repos, Bus: bus, Config: func() *config.Config { return cfg }, Log: logger})
@@ -475,8 +481,7 @@ func TestHookDisabledAndSkipped(t *testing.T) {
 // recorded, nothing else starts, and queued jobs are recorded as skipped
 // instead of vanishing.
 func TestHookShutdown(t *testing.T) {
-	f := newFixture(t)
-	f.cfg.Server.Hooks.Workers = 1
+	f := newFixture(t, func(c *config.Config) { c.Server.Hooks.Workers = 1 })
 	sha := f.commit("demo", "main", hookFiles(pick(sleepCmd, sleepSh)))
 	for range 3 {
 		f.push("demo", "main", sha)
