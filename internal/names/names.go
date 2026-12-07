@@ -21,22 +21,20 @@ var (
 	ErrInvalid = errors.New("invalid repository name")
 
 	validRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
-
-	// Windows device names are reserved even with an extension ("con.git"),
-	// so a repo with one of these names could not exist on disk there.
-	windowsReserved = map[string]bool{
-		"con": true, "prn": true, "aux": true, "nul": true,
-		"com1": true, "com2": true, "com3": true, "com4": true, "com5": true,
-		"com6": true, "com7": true, "com8": true, "com9": true,
-		"lpt1": true, "lpt2": true, "lpt3": true, "lpt4": true, "lpt5": true,
-		"lpt6": true, "lpt7": true, "lpt8": true, "lpt9": true,
-	}
 )
 
 // Normalize lowercases name, strips one trailing ".git", and validates the
 // result. It returns the canonical name or an error wrapping ErrInvalid.
 func Normalize(name string) (string, error) {
-	n := strings.ToLower(strings.TrimSpace(name))
+	n := strings.TrimSpace(name)
+	// Only ASCII may be case-folded: strings.ToLower maps the Kelvin sign
+	// (U+212A) to "k", which would make "Keep" an alias of "keep".
+	for i := 0; i < len(n); i++ {
+		if n[i] >= 0x80 {
+			return "", fmt.Errorf("%w: %q must be lowercase letters, digits, '.', '_' or '-'", ErrInvalid, n)
+		}
+	}
+	n = strings.ToLower(n)
 	n = strings.TrimSuffix(n, ".git")
 	if err := Validate(n); err != nil {
 		return "", err
@@ -60,9 +58,12 @@ func Validate(n string) error {
 	case strings.HasSuffix(n, ".git"):
 		return fmt.Errorf("%w: %q ends in '.git'", ErrInvalid, n)
 	case strings.HasSuffix(n, "."):
-		// Windows silently drops trailing dots from file names.
+		// Windows silently drops trailing dots from file names, so "a." and
+		// "a" would be the same directory there.
 		return fmt.Errorf("%w: %q ends in '.'", ErrInvalid, n)
-	case windowsReserved[n]:
+	case IsReservedDevice(n):
+		// Reserved with any extension ("con.txt"), on every OS: one name
+		// standard wherever the server runs (files.go).
 		return fmt.Errorf("%w: %q is a reserved device name", ErrInvalid, n)
 	}
 	return nil
