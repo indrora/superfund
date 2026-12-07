@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +45,7 @@ type env struct {
 	events *events.Log
 	srv    *Server
 	gitCfg string
+	users  *atomic.Pointer[keys.Set] // the keyfile's keys; tests may swap it
 
 	admin, alice, bob, outsider testKey
 }
@@ -103,13 +105,14 @@ func setup(t *testing.T) *env {
 	bus := events.NewBus(e.events, logger)
 
 	admins := keys.NewSet([]keys.Key{e.admin.key})
-	users := keys.NewSet([]keys.Key{e.alice.key, e.bob.key})
+	e.users = &atomic.Pointer[keys.Set]{}
+	e.users.Store(keys.NewSet([]keys.Key{e.alice.key, e.bob.key}))
 	cfg := config.Default()
 	cfg.Server.SSH.HostKey = filepath.Join(dir, "data", "host_ed25519")
 
 	srv, err := New(Options{
 		Git:    &githost.Service{Repos: e.repos, Bus: bus, Log: logger},
-		Keys:   func() *keys.Set { return users },
+		Keys:   func() *keys.Set { return e.users.Load() },
 		Admins: func() *keys.Set { return admins },
 		Config: func() *config.Config { return cfg },
 		Log:    logger,
@@ -349,7 +352,7 @@ func TestE2E(t *testing.T) {
 		}
 		out := e.mustGit(e.bob, e.dir, "clone", e.url("empty"), filepath.Join(e.dir, "empty-clone"))
 		if !strings.Contains(out, "empty repository") {
-			t.Logf("clone of empty repo said:\n%s", out)
+			t.Errorf("clone of empty repo said:\n%s", out)
 		}
 		e.failGit(e.bob, e.dir, `repository "nope" not found`, "clone", e.url("nope"), filepath.Join(e.dir, "nope"))
 		e.failGit(e.alice, work, "invalid repository name", "push", fmt.Sprintf("ssh://git@127.0.0.1:%d/repo/a/b.git", e.port), "main")
@@ -368,9 +371,12 @@ func TestE2E(t *testing.T) {
 	t.Run("nothing to push", func(t *testing.T) {
 		e := e.with(t)
 		e.mustGit(e.alice, work, "pull", "-q", "--rebase", e.url("proj"), "main")
+		// The shared worktree may hold commits from earlier subtests: push
+		// them, so the second push really has nothing to send.
+		e.mustGit(e.admin, work, "push", "-q", e.url("proj"), "main")
 		out := e.mustGit(e.admin, work, "push", e.url("proj"), "main")
 		if !strings.Contains(out, "up-to-date") {
-			t.Logf("second push said:\n%s", out)
+			t.Errorf("second push said:\n%s", out)
 		}
 	})
 }
@@ -443,5 +449,34 @@ func TestSessions(t *testing.T) {
 		if code != c.code || !strings.Contains(stderr, c.want) {
 			t.Errorf("%q: exit %d stderr %q; want exit %d containing %q", c.cmd, code, stderr, c.code, c.want)
 		}
+	}
+}
+
+// A key removed from the keyfile after its connection authenticated can't
+// start a session on that connection.
+func TestRemovedKeyLosesSessions(t *testing.T) {
+	e := setup(t)
+	c, err := gossh.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", e.port), &gossh.ClientConfig{
+		User:            "git",
+		Auth:            []gossh.AuthMethod{gossh.PublicKeys(e.bob.signer)},
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	e.users.Store(keys.NewSet([]keys.Key{e.alice.key})) // bob removed
+
+	s, err := c.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var stderr strings.Builder
+	s.Stderr = &stderr
+	err = s.Run("git-upload-pack proj")
+	if ee, ok := err.(*gossh.ExitError); !ok || ee.ExitStatus() == 0 || !strings.Contains(stderr.String(), "no longer authorized") {
+		t.Errorf("err %v, stderr %q", err, stderr.String())
 	}
 }

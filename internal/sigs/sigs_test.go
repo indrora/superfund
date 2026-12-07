@@ -97,6 +97,24 @@ func TestSSHSignatures(t *testing.T) {
 		t.Errorf("tampered author: %+v", info)
 	}
 
+	// A signature made for another purpose (ssh-keygen's "file" namespace)
+	// isn't a commit signature, even from a trusted key. Check the reason:
+	// it would be Bad anyway, as it signs other data.
+	data := filepath.Join(dir, "data")
+	if err := os.WriteFile(data, []byte("anything"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(t, dir, nil, "ssh-keygen", "-q", "-Y", "sign", "-f", key, "-n", "file", data)
+	fileSig, err := os.ReadFile(data + ".sig")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged = *c
+	forged.PGPSignature = string(fileSig)
+	if info := Commit(&forged, trust); info == nil || info.Status != Bad || !strings.Contains(info.Detail, "namespace") {
+		t.Errorf("wrong namespace: %+v", info)
+	}
+
 	parent, _ := c.Parent(0)
 	if info := Commit(parent, trust); info != nil {
 		t.Errorf("unsigned commit: %+v", info)

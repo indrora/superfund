@@ -111,17 +111,35 @@ func TestIncrAndDropPrefix(t *testing.T) {
 func TestTTL(t *testing.T) {
 	s := open(t, "")
 	defer s.Close()
-	if err := s.Put([]byte("t"), 1, time.Second); err != nil {
+	// Put hands the TTL to Badger (whose expiry it then is); 0 means none.
+	// Checked through the entry's expiry rather than by waiting it out.
+	start := time.Now()
+	if err := s.Put([]byte("t"), 1, time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	var v int
-	if err := s.Get([]byte("t"), &v); err != nil {
+	if err := s.Put([]byte("forever"), 1, 0); err != nil {
 		t.Fatal(err)
 	}
-	// Badger TTLs have one-second resolution.
-	time.Sleep(2100 * time.Millisecond)
-	if err := s.Get([]byte("t"), &v); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("after ttl: %v", err)
+	if err := s.Update(func(tx *Txn) error { return tx.Put([]byte("tx"), 1, time.Hour) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.View(func(tx *Txn) error {
+		for key, ttl := range map[string]time.Duration{"t": time.Hour, "tx": time.Hour, "forever": 0} {
+			item, err := tx.txn.Get([]byte(key))
+			if err != nil {
+				return err
+			}
+			got := item.ExpiresAt()
+			switch {
+			case ttl == 0 && got != 0:
+				t.Errorf("%s: expires at %d, want never", key, got)
+			case ttl != 0 && (got < uint64(start.Add(ttl).Unix()) || got > uint64(time.Now().Add(ttl).Unix()+1)):
+				t.Errorf("%s: expires at %d, want about %d", key, got, start.Add(ttl).Unix())
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

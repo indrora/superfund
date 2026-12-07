@@ -193,7 +193,8 @@ func TestRestartRequired(t *testing.T) {
 	}
 	b.Server.SSH.Port = 2222
 	b.Server.HTTP.TLSCert = "x"
-	if got := b.RestartRequired(a); len(got) != 2 {
-		t.Errorf("got %v", got)
+	got := strings.Join(b.RestartRequired(a), ";")
+	if got != "server.ssh.host/port;server.http TLS settings" {
+		t.Errorf("got %q", got)
 	}
 }

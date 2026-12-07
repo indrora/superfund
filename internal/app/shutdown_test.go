@@ -28,14 +28,16 @@ func TestShutdownSeparateGrace(t *testing.T) {
 	ssh := stopper{name: "ssh", stop: func(ctx context.Context) error {
 		dl, _ := ctx.Deadline()
 		sshLeft.Store(int64(time.Until(dl)))
-		return nil
+		<-ctx.Done() // a session that never ends
+		return ctx.Err()
 	}}
 	start := time.Now()
 	a.shutdown(slowHTTP, ssh)
 	if left := time.Duration(sshLeft.Load()); left < 200*time.Millisecond {
 		t.Errorf("ssh got %v of its %v grace", left, shutdownGrace)
 	}
-	if took := time.Since(start); took > 2*shutdownGrace {
+	// Both use their whole grace: one after the other would take twice it.
+	if took := time.Since(start); took > shutdownGrace*3/2 {
 		t.Errorf("shutdown took %v; listeners didn't stop concurrently", took)
 	}
 }
@@ -48,7 +50,7 @@ func TestStopHTTPWaitsForHandlers(t *testing.T) {
 	var finished atomic.Bool
 	srv := &http.Server{Handler: a.trackHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
-		<-r.Context().Done()              // Close cancels it
+		<-r.Context().Done()               // Close cancels it
 		time.Sleep(100 * time.Millisecond) // e.g. writing an event
 		finished.Store(true)
 	}))}

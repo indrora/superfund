@@ -165,8 +165,10 @@ func TestWalkTree(t *testing.T) {
 		t.Errorf("walked %s (submodules must be skipped)", got)
 	}
 
-	// Unsafe names stop the walk, whichever consumer walks.
-	for _, bad := range []string{".git", ".GIT", "git~1", ".git."} {
+	// Unsafe names stop the walk, whichever consumer walks. go-git refuses
+	// the plain .git spellings itself; the last three only our rule catches.
+	zwnj := string(rune(0x200c))
+	for _, bad := range []string{".git", ".GIT", "git~1", ".git.", `a\b`, ".g" + zwnj + "it", ".git::$INDEX_ALLOCATION"} {
 		evil := tree(t, st, object.TreeEntry{Name: bad, Mode: filemode.Dir, Hash: sub})
 		et, _ := object.GetTree(st, evil)
 		err := WalkTree(context.Background(), et, func(Entry) error { return nil })
