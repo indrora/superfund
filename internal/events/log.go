@@ -143,6 +143,13 @@ func matchType(want, got string) bool {
 	}
 }
 
+// MoveRepo moves a repo's own event log to a new name (repo rename). Stored
+// events keep the repo name they were recorded under, which is what it was
+// called when they happened; only where they're filed changes.
+func (l *Log) MoveRepo(oldName, newName string) (int, error) {
+	return l.st.MovePrefix(store.PrefixRepoEvents(oldName), store.PrefixRepoEvents(newName))
+}
+
 // DropRepo deletes a repo's own event log (used when a trashed repo is
 // purged). Entries it put in the global log stay there.
 func (l *Log) DropRepo(name string) error {

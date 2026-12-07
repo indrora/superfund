@@ -3,6 +3,7 @@ package events
 import (
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,6 +110,49 @@ func TestPagingAndSince(t *testing.T) {
 	}
 	if _, _, err := l.List(Query{Before: "not-a-ulid"}); err == nil {
 		t.Fatal("bad cursor should error")
+	}
+}
+
+func TestSummary(t *testing.T) {
+	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	cases := []struct {
+		ev   Event
+		want string
+	}{
+		{mustNew(t, TypePush, "r", PushData{Created: true, Commands: []RefUpdate{
+			{Ref: "refs/heads/main", New: a, Kind: KindCreate},
+			{Ref: "refs/tags/v1", Old: a, New: b, Kind: KindForce},
+			{Ref: "refs/heads/old", Old: b, Kind: KindDelete},
+		}}), "new repository; main created at aaaaaaa; v1 force aaaaaaa..bbbbbbb; old deleted (was bbbbbbb)"},
+		{mustNew(t, TypeKeyAdd, "", KeyData{Fingerprint: "SHA256:x", Comment: "bob"}), "SHA256:x (bob)"},
+		{mustNew(t, TypeRepoRename, "r", ChangeData{Before: "a", After: "b"}), "a → b"},
+		{mustNew(t, TypeRepoSet, "r", ChangeData{Field: "description", After: "hi"}), "description: hi"},
+		{mustNew(t, TypeRepoDelete, "r", ChangeData{Note: "trash r-1"}), "(trash r-1)"},
+		{mustNew(t, TypeRepoLock, "r", nil), ""},
+	}
+	for _, c := range cases {
+		if got := c.ev.Summary(); got != c.want {
+			t.Errorf("%s: Summary() = %q, want %q", c.ev.Type, got, c.want)
+		}
+	}
+}
+
+func TestMoveRepo(t *testing.T) {
+	l := newLog(t, nil)
+	for range 3 {
+		ev := mustNew(t, TypePush, "old", nil)
+		if err := l.Record(&ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := l.MoveRepo("old", "new"); err != nil || n != 3 {
+		t.Fatalf("moved %d, %v", n, err)
+	}
+	if evs, _, _ := l.List(Query{Repo: "new"}); len(evs) != 3 {
+		t.Fatalf("new has %d events", len(evs))
+	}
+	if evs, _, _ := l.List(Query{Repo: "old"}); len(evs) != 0 {
+		t.Fatalf("old still has %d events", len(evs))
 	}
 }
 
