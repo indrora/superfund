@@ -517,10 +517,9 @@ func (s *Server) raw(c *gin.Context, name, rawPath string) {
 
 type commitsPage struct {
 	repoPage
-	Commits []*object.Commit // plain list (history of a path)
-	Sigs    map[plumbing.Hash]*sigs.Info
-	Graph   []graphRow // graph view (whole history)
-	All     bool       // graph of every branch and tag
+	Rows    []graphRow
+	Graph   bool // whole history: rows carry the graph; a path's history is a plain list
+	All     bool // graph of every branch and tag
 	Page    int
 	More    bool
 	Partial bool // path history: the search stopped before the root
@@ -564,42 +563,36 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 		s.notFound(c, "That page is too far back; browse from an older commit instead.")
 		return
 	}
+	var err error
 	if fpath != "" {
 		// History of a path: parentage is simplified away, so no graph.
-		cs, more, partial, err := pathPage(c.Request.Context(), r, page.Rev.Commit, fpath, skip, commitsPerPage)
-		if err != nil {
+		var cs []*object.Commit
+		cs, data.More, data.Partial, err = pathPage(c.Request.Context(), r, page.Rev.Commit, fpath, skip, commitsPerPage)
+		for _, c := range cs {
+			data.Rows = append(data.Rows, graphRow{Commit: c})
+		}
+	} else {
+		var branches, tags []refInfo
+		if branches, tags, err = listRefs(r); err != nil {
 			s.serverError(c, err)
 			return
 		}
-		data.Commits, data.More, data.Partial = cs, more, partial
-		data.Sigs = map[plumbing.Hash]*sigs.Info{}
-		for _, c := range cs {
-			data.Sigs[c.Hash] = sigs.Commit(c, s.opts.TrustedKey)
+		data.All = c.Query("all") == "1"
+		tips := []plumbing.Hash{page.Rev.Commit.Hash}
+		if data.All {
+			if all := tipsOf(branches, tags); len(all) > 0 {
+				tips = all
+			}
 		}
-		s.render(c, http.StatusOK, "commits", data)
-		return
+		data.Graph, data.RowH = true, graphRowH
+		data.Rows, data.More, err = graphPage(c.Request.Context(), r, tips, skip, commitsPerPage, refLabels(branches, tags))
 	}
-
-	branches, tags, err := listRefs(r)
 	if err != nil {
 		s.serverError(c, err)
 		return
 	}
-	data.All = c.Query("all") == "1"
-	tips := []plumbing.Hash{page.Rev.Commit.Hash}
-	if data.All {
-		if all := tipsOf(branches, tags); len(all) > 0 {
-			tips = all
-		}
-	}
-	data.RowH = graphRowH
-	data.Graph, data.More, err = graphPage(c.Request.Context(), r, tips, skip, commitsPerPage, refLabels(branches, tags))
-	if err != nil {
-		s.serverError(c, err)
-		return
-	}
-	for i := range data.Graph {
-		data.Graph[i].Sig = sigs.Commit(data.Graph[i].Commit, s.opts.TrustedKey)
+	for i := range data.Rows {
+		data.Rows[i].Sig = sigs.Commit(data.Rows[i].Commit, s.opts.TrustedKey)
 	}
 	s.render(c, http.StatusOK, "commits", data)
 }
