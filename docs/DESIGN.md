@@ -222,8 +222,13 @@ Go has no mainstream round-trip TOML writer that keeps comments. So `functl` mak
 **text-level edits**:
 
 - `mirror add` appends a new `[[repos.mirror]]` block at the end of the file.
-- `mirror del` finds the block's byte span using `pelletier/go-toml/v2/unstable`'s parser,
-  which reports positions, and cuts it out.
+- `mirror del` finds the block by its lines: the `[[repos.mirror]]` header, any comments
+  directly above it, and every line up to the next table header. It needs exactly one
+  `name = ...` line matching the mirror. (The plan was to use go-toml's `unstable` parser for
+  byte spans. That API isn't stable, and the line scan plus the re-parse check below is
+  enough.)
+- The re-parse check compares old and new configs. The edit must add or remove exactly that
+  one mirror, leaving every other mirror and every other setting unchanged.
 - Every edit is then re-parsed and validated. It is written to `config.toml.tmp`, fsynced and
   renamed over the original, with the previous file kept as `config.toml.bak`. The server
   then reloads.
@@ -574,6 +579,29 @@ first renamed with a `-local-<shortsha>` suffix. History is never dropped.
 
 **Mirror → normal repo:** `functl mirror convert NAME` removes the mirror block from
 config, clears `meta.mirror`, and keeps all refs. From then on it is pushable.
+
+### 11.3 As implemented in M6
+
+- **Preserved refs are tracked by name** in `mirror/<name>/state.preserved`, not recognized
+  by suffix pattern. A real upstream branch called `x-deleted-2020-01-01-00-00` is still
+  mirrored normally. Only refs Superfund made itself are exempt from "deleted" detection and
+  are moved aside on a collision.
+- An empty `timestamp_branch` (with `timestamp = true`) means upstream's default branch.
+- An upstream that advertises no refs is an error, not "everything was deleted". A
+  misconfigured URL or a wiped upstream never triggers a mass rename.
+- `mirror.sync` events are published only when refs changed, when the sync failed, or when an
+  admin ran it with `functl mirror sync`. Quiet scheduled syncs only update `state`, so the
+  log doesn't fill with no-ops.
+- The scheduler checks every 5s and starts the most overdue mirror, one at a time. Each sync
+  holds the repo lock, so it can't interleave with a push to a mirror being converted.
+  Syncs time out after 30 minutes. Jitter is ±10% with a floor of 1 minute.
+- `functl mirror add NAME URL [--cadence --timestamp --timestamp-branch a,b --token-env
+  --token-file --ssh-key --ssh-known-hosts]` refuses names of existing repos before touching
+  `config.toml`. It starts the first sync in the background.
+- `functl mirror del NAME` stops mirroring but **keeps the repository read-only**, because
+  deleting a mirror's data is too easy to do by accident. Use `mirror convert` to make it
+  pushable, or `repo delete` to trash it.
+- The repo page shows the upstream, the last successful sync and the last error.
 
 ---
 
