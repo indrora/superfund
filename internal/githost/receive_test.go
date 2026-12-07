@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -300,6 +301,55 @@ func TestDeleteDefaultBranch(t *testing.T) {
 	}
 	if !p.stored(c[0]) {
 		t.Error("restored repo lost its objects")
+	}
+}
+
+// TestDeleteLastBranchWhileRead: deleting the last branch while a clone is
+// reading the repository (which on Windows blocks moving it to the trash)
+// leaves the repository whole and empty, and tells the pusher so. Elsewhere
+// open files don't block the move, so it is simply deleted.
+func TestDeleteLastBranchWhileRead(t *testing.T) {
+	p := newPusher(t)
+	p.repos.SetBusyWait(100 * time.Millisecond)
+	zero := plumbing.ZeroHash
+	c := p.commit("", "a.txt")
+	p.push([]command{{zero, c[0], "refs/heads/main"}}, c)
+
+	// A reader in the middle of a clone: it has read objects and keeps the
+	// pack open until it closes.
+	r, closeRepo, err := p.repos.OpenRead("proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRepo()
+	if _, err := r.CommitObject(c[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	out := p.push([]command{{c[0], zero, "refs/heads/main"}}, nil)
+	if !strings.Contains(out, "ok refs/heads/main") {
+		t.Fatalf("delete main: %q", out)
+	}
+	if runtime.GOOS != "windows" {
+		if !strings.Contains(out, "Deleted repository proj") {
+			t.Fatalf("not deleted: %q", out)
+		}
+		return
+	}
+	if !strings.Contains(out, "Could not move repository proj to the trash: it is in use") ||
+		strings.Contains(out, "Deleted repository") || strings.Contains(out, `\`) {
+		t.Fatalf("in-use delete: %q", out)
+	}
+	if _, err := p.repos.Get("proj"); err != nil {
+		t.Fatalf("repo lost its metadata: %v", err)
+	}
+	if p.ref("refs/heads/main") != zero {
+		t.Fatal("main still exists")
+	}
+	// Once the reader is done, an admin delete goes through.
+	_ = closeRepo()
+	if _, err := p.repos.Delete("proj", "admin"); err != nil {
+		t.Fatalf("delete after the reader closed: %v", err)
 	}
 }
 

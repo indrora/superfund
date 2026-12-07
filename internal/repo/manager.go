@@ -46,6 +46,14 @@ type Manager struct {
 	log   *log.Logger
 	locks kmutex.KMutex
 	now   func() time.Time
+
+	// Moving a repo directory (renameDir): rename and busy are os.Rename and
+	// renameBusy, swapped in tests; drain marks repos whose readers it waits
+	// for, at most busyWait.
+	drain    draining
+	rename   func(src, dst string) error
+	busy     func(error) bool
+	busyWait time.Duration
 }
 
 // NewManager prepares root (creating repos/, trash/ and an empty tmp/) and
@@ -68,6 +76,9 @@ func NewManager(root string, st *store.Store, logger *log.Logger) (*Manager, err
 		st:       st,
 		log:      logger,
 		now:      time.Now,
+		rename:   os.Rename,
+		busy:     renameBusy,
+		busyWait: DefaultBusyWait,
 	}
 	for _, d := range []string{m.reposDir, m.trashDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -159,9 +170,16 @@ func (m *Manager) Open(name string) (*git.Repository, error) {
 // build) with gitutil.OpenSnapshot: much faster for walking history, but it
 // doesn't see objects written after the open, and close must be called.
 // Writers (pushes, mirror syncs) use Open.
+//
+// While a delete, rename or removal of the repo waits for its readers to
+// close (Windows, see renameDir), OpenRead fails with ErrInUse instead of
+// opening more files that would keep it waiting.
 func (m *Manager) OpenRead(name string) (r *git.Repository, close func() error, err error) {
 	if !m.Exists(name) {
 		return nil, nil, fmt.Errorf("%w: %s", ErrNotFound, name)
+	}
+	if m.drain.active(name) {
+		return nil, nil, fmt.Errorf("%w: %s", ErrInUse, name)
 	}
 	r, close, err = gitutil.OpenSnapshot(m.Path(name))
 	if err != nil {
@@ -323,7 +341,7 @@ func (m *Manager) Rename(oldName, newName string) (Meta, error) {
 		return Meta{}, fmt.Errorf("%w: %s (directory exists without metadata)", ErrExists, newName)
 	}
 	meta.Name = newName
-	err = m.move("rename "+oldName+" → "+newName, m.Path(oldName), m.Path(newName),
+	err = m.move("rename "+oldName+" → "+newName, oldName, m.Path(oldName), m.Path(newName),
 		store.KeyRepoMeta(newName), meta, store.KeyRepoMeta(oldName))
 	if err != nil {
 		return Meta{}, err
@@ -352,7 +370,7 @@ func (m *Manager) DeleteLocked(name, by string) (TrashEntry, error) {
 	id := m.trashID(name, now)
 	entry := TrashEntry{ID: id, Name: name, DeletedAt: now, By: by, Meta: meta}
 
-	err = m.move("move "+name+" to trash", m.Path(name), m.trashPath(id),
+	err = m.move("move "+name+" to trash", name, m.Path(name), m.trashPath(id),
 		store.KeyTrash(id), entry, store.KeyRepoMeta(name))
 	if err != nil {
 		return TrashEntry{}, err
@@ -368,9 +386,10 @@ func (m *Manager) DeleteLocked(name, by string) (TrashEntry, error) {
 // transaction: val is stored at newKey and oldKey is deleted. If the
 // transaction fails, the directory is moved back so disk and DB agree; if
 // even that fails, the next start's reconciliation sorts it out. op names the
-// move in errors and logs. The caller holds the locks for both names.
-func (m *Manager) move(op, src, dst string, newKey []byte, val any, oldKey []byte) error {
-	if err := os.Rename(src, dst); err != nil {
+// move in errors and logs; readers of repo name ("" for none) may hold src
+// open (renameDir). The caller holds the locks for both names.
+func (m *Manager) move(op, name, src, dst string, newKey []byte, val any, oldKey []byte) error {
+	if err := m.renameDir(name, src, dst); err != nil {
 		return fmt.Errorf("repo: %s: %w", op, err)
 	}
 	err := m.st.Update(func(t *store.Txn) error {
@@ -380,7 +399,7 @@ func (m *Manager) move(op, src, dst string, newKey []byte, val any, oldKey []byt
 		return t.Delete(oldKey)
 	})
 	if err != nil {
-		if rerr := os.Rename(dst, src); rerr != nil {
+		if rerr := m.rename(dst, src); rerr != nil {
 			m.log.Error("repo move rollback failed; restart to reconcile", "op", op, "err", rerr)
 		}
 		return err
@@ -448,7 +467,7 @@ func (m *Manager) Restore(id, newName string) (Meta, error) {
 	}
 	meta := e.Meta
 	meta.Name = name
-	err = m.move("restore "+id, m.trashPath(id), m.Path(name),
+	err = m.move("restore "+id, "", m.trashPath(id), m.Path(name),
 		store.KeyRepoMeta(name), meta, store.KeyTrash(id))
 	if err != nil {
 		return Meta{}, err
@@ -522,15 +541,16 @@ func (m *Manager) RemoveIfEmptyLocked(name string) (bool, error) {
 	if hasRefs {
 		return false, nil
 	}
-	// Move the directory out of the way first: if that fails (Windows keeps
-	// files open for a moment), the repo is left whole, metadata and all,
-	// rather than as a directory without metadata that blocks the name.
+	// Move the directory out of the way first: if that fails (on Windows a
+	// reader still has files open past renameDir's wait), the repo is left
+	// whole, metadata and all, rather than as a directory without metadata
+	// that blocks the name.
 	doomed := filepath.Join(m.tmpDir, "removed-"+name+"-"+strconv.FormatInt(m.now().UnixNano(), 36))
-	if err := os.Rename(m.Path(name), doomed); err != nil {
+	if err := m.renameDir(name, m.Path(name), doomed); err != nil {
 		return false, fmt.Errorf("repo %s: remove: %w", name, err)
 	}
 	if err := m.st.Delete(store.KeyRepoMeta(name)); err != nil {
-		if rerr := os.Rename(doomed, m.Path(name)); rerr != nil {
+		if rerr := m.rename(doomed, m.Path(name)); rerr != nil {
 			m.log.Error("remove rollback failed", "repo", name, "err", rerr)
 		}
 		return false, err
