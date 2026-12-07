@@ -42,6 +42,8 @@ type Backend struct {
 	Log     *log.Logger
 	// Search is the indexer, for reindex and status; nil if unavailable.
 	Search Indexer
+	// Mirrors syncs mirrors, for functl mirror and status; nil if unavailable.
+	Mirrors Mirrorer
 }
 
 // Functl runs admin commands.
@@ -98,6 +100,12 @@ func New(b Backend) *Functl {
 		{group: "Repositories", path: "repo lock", args: "<name>", help: "refuse pushes from non-admins", run: repoLock},
 		{group: "Repositories", path: "repo unlock", args: "<name>", help: "allow pushes again", run: repoUnlock},
 		{group: "Repositories", path: "repo delete", args: "<name>", help: "move a repository to the trash", run: repoDelete},
+
+		{group: "Mirrors", path: "mirror list", help: "list mirrors with their last and next sync", run: mirrorList},
+		{group: "Mirrors", path: "mirror add", args: "<name> <upstream> [--cadence 6h] [--timestamp] [--timestamp-branch main,dev] [--token-env VAR | --token-file F | --ssh-key K --ssh-known-hosts H]", help: "mirror an upstream (edits config.toml)", run: mirrorAdd},
+		{group: "Mirrors", path: "mirror sync", args: "<name>", help: "sync a mirror now and show what changed", run: mirrorSync},
+		{group: "Mirrors", path: "mirror del", args: "<name>", help: "stop mirroring; the repository stays, read-only", run: mirrorDel},
+		{group: "Mirrors", path: "mirror convert", args: "<name>", help: "make a mirror an ordinary, pushable repository", run: mirrorConvert},
 
 		{group: "Trash", path: "trash list", help: "list deleted repositories", run: trashList},
 		{group: "Trash", path: "trash restore", args: "<id> [newname]", help: "bring a deleted repository back", run: trashRestore},

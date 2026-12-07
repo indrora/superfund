@@ -226,7 +226,7 @@ func status(c *call) error {
 	row("repositories", fmt.Sprintf("%d public, %d unlisted, %d mirrors (%d locked)", public, unlisted, mirrors, locked))
 	row("trash", fmt.Sprintf("%d (kept %s)", len(trash), cfg.Repos.TrashRetention))
 	row("keys", fmt.Sprintf("%d push, %d admin (keyfile %s)", c.b.Keys.Set().Len(), c.b.Admins().Len(), c.b.Keys.Path()))
-	row("mirrors configured", fmt.Sprint(len(cfg.Repos.Mirror)))
+	row("mirrors", mirrorStatus(c.b))
 	row("search index", searchStatus(c.b))
 	row("hooks", fmt.Sprintf("run_hooks=%v timeout=%s workers=%d", cfg.Server.Hooks.RunHooks, cfg.Server.Hooks.Timeout, cfg.Server.Hooks.Workers))
 	row("event retention", retention)

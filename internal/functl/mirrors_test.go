@@ -1,0 +1,167 @@
+package functl
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/mirror"
+	"github.com/indrora/superfund/internal/repo"
+)
+
+// fakeMirrors records what functl asks of the mirror service.
+type fakeMirrors struct {
+	mu     sync.Mutex
+	synced []string
+	forgot []string
+	cfg    func() *config.Config
+	syncCh chan string
+}
+
+func (f *fakeMirrors) SyncNow(_ context.Context, name string, _ events.Actor) (events.MirrorSyncData, error) {
+	f.mu.Lock()
+	f.synced = append(f.synced, name)
+	f.mu.Unlock()
+	select {
+	case f.syncCh <- name:
+	default:
+	}
+	return events.MirrorSyncData{Added: []string{"main"}, Duration: "1s"}, nil
+}
+
+func (f *fakeMirrors) List() []mirror.Status {
+	var out []mirror.Status
+	for _, m := range f.cfg().Repos.Mirror {
+		out = append(out, mirror.Status{Config: m})
+	}
+	return out
+}
+
+func (f *fakeMirrors) Forget(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forgot = append(f.forgot, name)
+	return nil
+}
+
+// newMirrorFixture is newFixture with a real config.toml whose reload
+// reconciles repos, as the app does.
+func newMirrorFixture(t *testing.T) (*fixture, *fakeMirrors, string) {
+	t.Helper()
+	fx := newFixture(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	base := "[server]\nname = \"t\"\n\n[repos]\nkeyfile = \"keys\"\nroot = \"data\"\n\n" +
+		"[[repos.mirror]]\nname = \"upstream\"\nupstream = \"https://example.com/x.git\"\n"
+	if err := os.WriteFile(path, []byte(base), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var cur atomic.Pointer[config.Config]
+	load := func() error {
+		cfg, err := config.Load(path)
+		if err != nil {
+			return err
+		}
+		var names []string
+		for _, m := range cfg.Repos.Mirror {
+			names = append(names, m.Name)
+		}
+		if _, err := fx.b.Repos.Reconcile(names); err != nil {
+			return err
+		}
+		cur.Store(cfg)
+		return nil
+	}
+	if err := load(); err != nil {
+		t.Fatal(err)
+	}
+	fm := &fakeMirrors{cfg: cur.Load, syncCh: make(chan string, 4)}
+	fx.b.Config = cur.Load
+	fx.b.Reload = load
+	fx.b.Mirrors = fm
+	fx.f = New(fx.b)
+	return fx, fm, path
+}
+
+func TestMirrorCommands(t *testing.T) {
+	fx, fm, path := newMirrorFixture(t)
+
+	out := fx.ok("mirror", "add", "newone", "https://example.com/new.git", "--cadence", "6h", "--timestamp-branch", "main,dev")
+	if !strings.Contains(out, "added mirror newone") {
+		t.Errorf("add output: %s", out)
+	}
+	data, _ := os.ReadFile(path)
+	for _, want := range []string{`name = "newone"`, `cadence = "6h"`, `timestamp_branch = ["main", "dev"]`, "timestamp = true"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("config lacks %q:\n%s", want, data)
+		}
+	}
+	meta, err := fx.b.Repos.Get("newone")
+	if err != nil || !meta.Mirror {
+		t.Fatalf("mirror repo not created: %+v %v", meta, err)
+	}
+	if ev := fx.lastEvent("newone"); ev.Type != events.TypeMirrorAdd {
+		t.Errorf("event = %s", ev.Type)
+	}
+	select {
+	case <-fm.syncCh:
+	case <-time.After(5 * time.Second):
+		t.Error("first sync wasn't started")
+	}
+
+	// Names already taken by an ordinary repo are refused before config.toml
+	// is touched.
+	if _, err := fx.b.Repos.Create("taken", repo.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(path)
+	fx.fail(1, "already exists", "mirror", "add", "taken", "https://example.com/t.git")
+	fx.fail(2, "scheme", "mirror", "add", "local", "/etc/passwd")
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Error("refused add changed config.toml")
+	}
+
+	if out := fx.ok("mirror", "list"); !strings.Contains(out, "newone") || !strings.Contains(out, "never synced") {
+		t.Errorf("list:\n%s", out)
+	}
+	if out := fx.ok("mirror", "sync", "newone"); !strings.Contains(out, "added main") {
+		t.Errorf("sync output: %s", out)
+	}
+
+	fx.ok("mirror", "del", "newone")
+	data, _ = os.ReadFile(path)
+	if strings.Contains(string(data), "newone") {
+		t.Errorf("del left the block:\n%s", data)
+	}
+	if meta, _ := fx.b.Repos.Get("newone"); !meta.Mirror {
+		t.Error("del should keep the repo read-only (still a mirror)")
+	}
+
+	// convert: works for the orphan we just made, and for a configured one.
+	fx.ok("mirror", "convert", "newone")
+	if meta, _ := fx.b.Repos.Get("newone"); meta.Mirror {
+		t.Error("convert left the mirror flag")
+	}
+	fx.ok("mirror", "convert", "upstream")
+	if fx.b.Config().IsMirror("upstream") {
+		t.Error("convert left upstream in the config")
+	}
+	if meta, _ := fx.b.Repos.Get("upstream"); meta.Mirror {
+		t.Error("upstream still flagged")
+	}
+	if ev := fx.lastEvent("upstream"); ev.Type != events.TypeMirrorConvert {
+		t.Errorf("event = %s", ev.Type)
+	}
+	fx.fail(1, "not a mirror", "mirror", "convert", "taken")
+
+	if out := fx.ok("status"); !strings.Contains(out, "0 configured") {
+		t.Errorf("status:\n%s", out)
+	}
+}

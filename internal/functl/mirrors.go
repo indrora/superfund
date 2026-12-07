@@ -1,0 +1,281 @@
+package functl
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/mirror"
+	"github.com/indrora/superfund/internal/repo"
+)
+
+// Mirrorer is the part of the mirror service functl uses.
+type Mirrorer interface {
+	SyncNow(ctx context.Context, name string, actor events.Actor) (events.MirrorSyncData, error)
+	List() []mirror.Status
+	Forget(name string) error
+}
+
+func (c *call) mirrors() (Mirrorer, error) {
+	if c.b.Mirrors == nil {
+		return nil, errors.New("mirroring is not available")
+	}
+	return c.b.Mirrors, nil
+}
+
+// mirror list
+func mirrorList(c *call) error {
+	if _, err := c.noFlags(0, 0); err != nil {
+		return err
+	}
+	ms, err := c.mirrors()
+	if err != nil {
+		return err
+	}
+	list := ms.List()
+	if len(list) == 0 {
+		c.printf("no mirrors configured\n")
+		return nil
+	}
+	cfg := c.b.Config()
+	tw := c.table()
+	fmt.Fprintf(tw, "NAME\tUPSTREAM\tCADENCE\tLAST SYNC\tNEXT\tSTATUS\n")
+	for _, s := range list {
+		status := "ok"
+		switch {
+		case s.Running:
+			status = "syncing"
+		case s.State.LastAttempt.IsZero():
+			status = "never synced"
+		case s.State.LastError != "":
+			status = "failing: " + s.State.LastError
+		}
+		next := "now"
+		if s.State.NextSync.After(time.Now()) {
+			next = "in " + time.Until(s.State.NextSync).Round(time.Minute).String()
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", s.Config.Name, s.Config.Upstream,
+			cfg.MirrorCadence(&s.Config), fmtTime(s.State.LastSuccess), next, status)
+	}
+	return tw.Flush()
+}
+
+// mirror sync NAME
+func mirrorSync(c *call) error {
+	pos, err := c.noFlags(1, 1)
+	if err != nil {
+		return err
+	}
+	ms, err := c.mirrors()
+	if err != nil {
+		return err
+	}
+	name, err := repoName(pos[0])
+	if err != nil {
+		return err
+	}
+	c.printf("syncing %s...\n", name)
+	res, err := ms.SyncNow(c.ctx, name, c.id.Actor())
+	if err != nil {
+		return err
+	}
+	ev, err := events.New(events.TypeMirrorSync, name, c.id.Actor(), res)
+	if err != nil {
+		return err
+	}
+	c.printf("%s: %s\n", name, ev.Summary())
+	return nil
+}
+
+// mirror add NAME UPSTREAM [flags]
+func mirrorAdd(c *call) error {
+	fs := flag.NewFlagSet("mirror add", flag.ContinueOnError)
+	cadence := fs.String("cadence", "", "how often to sync (default repos.mirror_cadence)")
+	timestamp := fs.Bool("timestamp", false, "keep timestamp refs of branch tips")
+	tsBranches := fs.String("timestamp-branch", "", "comma-separated branches to timestamp (default: upstream's default branch)")
+	tokenEnv := fs.String("token-env", "", "environment variable holding an HTTP token")
+	tokenFile := fs.String("token-file", "", "file holding an HTTP token")
+	sshKey := fs.String("ssh-key", "", "SSH private key for the upstream")
+	knownHosts := fs.String("ssh-known-hosts", "", "known_hosts file pinning the upstream's host key")
+	pos, err := c.parse(fs, 2, 2)
+	if err != nil {
+		return err
+	}
+	ms, err := c.mirrors()
+	if err != nil {
+		return err
+	}
+	name, err := repoName(pos[0])
+	if err != nil {
+		return err
+	}
+	if _, err := config.UpstreamURL(pos[1]); err != nil {
+		return usagef("upstream: %v", err)
+	}
+	cfg := c.b.Config()
+	if cfg.IsMirror(name) {
+		return fmt.Errorf("%s is already a mirror", name)
+	}
+	// Reconciliation refuses a mirror whose name an ordinary repo has, so
+	// check before touching config.toml.
+	if c.b.Repos.Exists(name) {
+		return fmt.Errorf("a repository named %s already exists; pick another name for the mirror", name)
+	}
+	m := config.MirrorConfig{Name: name, Upstream: pos[1], Timestamp: *timestamp,
+		AuthTokenEnv: *tokenEnv, AuthTokenFile: *tokenFile, SSHKey: *sshKey, SSHKnownHosts: *knownHosts}
+	if *cadence != "" {
+		var d config.Duration
+		if err := d.UnmarshalText([]byte(*cadence)); err != nil || d <= 0 {
+			return usagef("--cadence %q: want a duration like 6h or 1d", *cadence)
+		}
+		m.Cadence = d
+	}
+	if *tsBranches != "" {
+		for b := range strings.SplitSeq(*tsBranches, ",") {
+			if b = strings.TrimSpace(b); b != "" {
+				m.TimestampBranch = append(m.TimestampBranch, b)
+			}
+		}
+		m.Timestamp = true
+	}
+
+	err = config.EditFile(cfg.Path,
+		func(b []byte) ([]byte, error) { return config.AppendMirrorText(b, m), nil },
+		config.CheckMirrorAdded(name))
+	if err != nil {
+		return err
+	}
+	if err := c.b.Reload(); err != nil {
+		return fmt.Errorf("config.toml was updated but the reload failed: %w", err)
+	}
+	c.publish(events.TypeMirrorAdd, name, events.ChangeData{After: m.Upstream})
+	c.printf("added mirror %s of %s\n", name, m.Upstream)
+
+	// The first sync can take a while; don't hold the session for it.
+	actor := c.id.Actor()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+		defer cancel()
+		if _, err := ms.SyncNow(ctx, name, actor); err != nil {
+			c.b.Log.Warn("first mirror sync failed", "mirror", name, "err", err)
+		}
+	}()
+	c.printf("first sync started; see `functl mirror list` or `functl log %s`\n", name)
+	return nil
+}
+
+// removeFromConfig cuts name's block from config.toml and reloads.
+func (c *call) removeMirrorFromConfig(name string) error {
+	cfg := c.b.Config()
+	err := config.EditFile(cfg.Path,
+		func(b []byte) ([]byte, error) { return config.RemoveMirrorText(b, name) },
+		config.CheckMirrorRemoved(name))
+	if err != nil {
+		return err
+	}
+	if err := c.b.Reload(); err != nil {
+		return fmt.Errorf("config.toml was updated but the reload failed: %w", err)
+	}
+	return nil
+}
+
+// mirror del NAME: stop mirroring. The repository stays, read-only.
+func mirrorDel(c *call) error {
+	pos, err := c.noFlags(1, 1)
+	if err != nil {
+		return err
+	}
+	ms, err := c.mirrors()
+	if err != nil {
+		return err
+	}
+	name, err := repoName(pos[0])
+	if err != nil {
+		return err
+	}
+	m, ok := c.b.Config().FindMirror(name)
+	if !ok {
+		return fmt.Errorf("%s is not a configured mirror", name)
+	}
+	if err := c.removeMirrorFromConfig(name); err != nil {
+		return err
+	}
+	_ = ms.Forget(name)
+	c.publish(events.TypeMirrorDel, name, events.ChangeData{Before: m.Upstream})
+	c.printf("stopped mirroring %s; the repository is kept read-only\n", name)
+	c.printf("(`functl mirror convert %s` makes it pushable, `functl repo delete %s` trashes it)\n", name, name)
+	return nil
+}
+
+// mirror convert NAME: turn a mirror into an ordinary, pushable repository,
+// keeping every ref.
+func mirrorConvert(c *call) error {
+	pos, err := c.noFlags(1, 1)
+	if err != nil {
+		return err
+	}
+	ms, err := c.mirrors()
+	if err != nil {
+		return err
+	}
+	name, err := repoName(pos[0])
+	if err != nil {
+		return err
+	}
+	meta, err := c.liveRepo(name)
+	if err != nil {
+		return err
+	}
+	upstream := ""
+	if m, ok := c.b.Config().FindMirror(name); ok {
+		upstream = m.Upstream
+		if err := c.removeMirrorFromConfig(name); err != nil {
+			return err
+		}
+	} else if !meta.Mirror {
+		return fmt.Errorf("%s is not a mirror", name)
+	}
+	if _, err := c.b.Repos.Update(name, func(m *repo.Meta) error { m.Mirror = false; return nil }); err != nil {
+		return err
+	}
+	_ = ms.Forget(name)
+	c.publish(events.TypeMirrorConvert, name, events.ChangeData{Before: upstream, Note: "now an ordinary repository"})
+	c.printf("%s is now an ordinary repository; pushes are accepted\n", name)
+	return nil
+}
+
+// mirrorStatus is the status line for mirrors.
+func mirrorStatus(b *Backend) string {
+	if b.Mirrors == nil {
+		return "off"
+	}
+	list := b.Mirrors.List()
+	var failing []string
+	var next time.Time
+	nextName := ""
+	for _, s := range list {
+		if s.State.LastError != "" {
+			failing = append(failing, s.Config.Name)
+		}
+		if nextName == "" || s.State.NextSync.Before(next) {
+			next, nextName = s.State.NextSync, s.Config.Name
+		}
+	}
+	out := fmt.Sprintf("%d configured", len(list))
+	if nextName != "" {
+		when := "now"
+		if next.After(time.Now()) {
+			when = "in " + time.Until(next).Round(time.Minute).String()
+		}
+		out += fmt.Sprintf(", next %s %s", nextName, when)
+	}
+	if len(failing) > 0 {
+		out += ", failing: " + strings.Join(failing, ", ")
+	}
+	return out
+}
