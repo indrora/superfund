@@ -44,12 +44,17 @@ type Service struct {
 	mu      sync.Mutex
 	tasks   map[string]*task // runs not started yet, at most one per repo
 	running int
-	work    chan string
-	closed  bool
+	// queue holds the repos waiting for a worker, oldest first. A queued
+	// repo has a task with no timer, and a queued task absorbs further
+	// calls, so each repo is in it at most once: it is bounded by the
+	// number of repos, never full, and nothing is skipped.
+	queue  []string
+	wake   chan struct{} // capacity 1: "queue may be non-empty"
+	closed bool
 }
 
 // task is a repo's index run that hasn't started: debouncing while timer
-// is set, then waiting in work for a worker.
+// is set, then waiting in queue for a worker.
 type task struct {
 	timer *time.Timer
 	force bool // the run ignores "nothing changed"
@@ -75,7 +80,7 @@ func New(opts Options) (*Service, error) {
 	}
 	return &Service{
 		opts: opts, log: opts.Log, searcher: s,
-		tasks: map[string]*task{}, work: make(chan string, 1024),
+		tasks: map[string]*task{}, wake: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -204,13 +209,44 @@ func (s *Service) schedule(name string, force bool, wait time.Duration) {
 			t.timer.Stop()
 			t.timer = nil
 		}
-		select {
-		case s.work <- name:
-		default:
-			delete(s.tasks, name)
-			s.log.Warn("search: queue full; skipping", "repo", name)
-		}
+		s.queue = append(s.queue, name)
+		s.signal()
 	}
+}
+
+// signal wakes a waiting worker. The send never blocks: a pending wake-up
+// already covers this one. Called with s.mu held or not, either is fine.
+func (s *Service) signal() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// next takes the oldest queued repo and its force flag. ok is false when
+// the queue is empty.
+func (s *Service) next() (name string, force, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queue) == 0 {
+		return "", false, false
+	}
+	name = s.queue[0]
+	s.queue[0] = "" // let the string go
+	s.queue = s.queue[1:]
+	if len(s.queue) == 0 {
+		s.queue = nil // drop the drained backing array
+	} else {
+		// One wake-up is buffered at most; pass it on so another idle
+		// worker picks up the rest.
+		s.signal()
+	}
+	if t := s.tasks[name]; t != nil {
+		force = t.force
+	}
+	delete(s.tasks, name)
+	s.running++
+	return name, force, true
 }
 
 // Reindex queues name now, ignoring the debounce and "nothing changed".
@@ -252,24 +288,25 @@ func (s *Service) State(name string) (State, bool) { return loadState(s.opts.Sto
 
 func (s *Service) worker(ctx context.Context) {
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		case name := <-s.work:
-			s.mu.Lock()
-			force := s.tasks[name] != nil && s.tasks[name].force
-			delete(s.tasks, name)
-			s.running++
-			s.mu.Unlock()
-
-			if err := s.IndexRepo(ctx, name, force); err != nil && ctx.Err() == nil {
-				s.log.Warn("search: index failed", "repo", name, "err", err)
-			}
-
-			s.mu.Lock()
-			s.running--
-			s.mu.Unlock()
 		}
+		name, force, ok := s.next()
+		if !ok {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.wake:
+			}
+			continue
+		}
+		if err := s.IndexRepo(ctx, name, force); err != nil && ctx.Err() == nil {
+			s.log.Warn("search: index failed", "repo", name, "err", err)
+		}
+
+		s.mu.Lock()
+		s.running--
+		s.mu.Unlock()
 	}
 }
 

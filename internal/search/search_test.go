@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -301,6 +302,29 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestQueueNeverDrops: queueing more repos than any fixed buffer would hold
+// (the queue used to be a 1024-entry channel that skipped the overflow)
+// keeps every one, once each, and the workers drain them all.
+func TestQueueNeverDrops(t *testing.T) {
+	f := newFixture(t)
+	const n = 3000
+	for i := range n {
+		f.svc.enqueueNow(fmt.Sprintf("r%04d", i), false)
+	}
+	// Queueing a repo again is absorbed by its queued run.
+	f.svc.enqueueNow("r0000", true)
+	if _, queued, _ := f.svc.QueueDepth(); queued != n {
+		t.Fatalf("queued = %d, want %d", queued, n)
+	}
+
+	// None of these repos exist, so each run is quick and drops nothing.
+	f.startWorkers(4)
+	waitFor(t, "the queue to drain", func() bool {
+		p, q, r := f.svc.QueueDepth()
+		return p == 0 && q == 0 && r == 0
+	})
 }
 
 // TestMissedEventsAreMadeUp: when search falls behind and the bus drops a
