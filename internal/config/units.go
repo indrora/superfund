@@ -77,7 +77,15 @@ func (d Duration) MarshalText() ([]byte, error) {
 	if td%day == 0 {
 		return fmt.Appendf(nil, "%dd", td/day), nil
 	}
-	return []byte(td.String()), nil
+	// Drop zero minutes and seconds: "6h0m0s" → "6h", "1h30m0s" → "1h30m".
+	s := td.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return []byte(s), nil
 }
 
 func (d Duration) String() string {
