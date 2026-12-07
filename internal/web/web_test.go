@@ -2,12 +2,14 @@ package web
 
 import (
 	"archive/zip"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +24,7 @@ import (
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/githost"
 	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/search"
 	"github.com/indrora/superfund/internal/store"
 )
 
@@ -79,7 +82,29 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	searchSvc, err := search.New(search.Options{Dir: filepath.Join(root, "index"), Repos: repos, Store: st,
+		Config: func() *config.Config { return cfg }, Log: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	searchCtx, stopSearch := context.WithCancel(context.Background())
+	searchDone := make(chan struct{})
+	go func() { searchSvc.Run(searchCtx); close(searchDone) }()
+	t.Cleanup(func() {
+		stopSearch()
+		<-searchDone
+		// zoekt unmaps shards from GC finalizers; Windows can't delete
+		// mapped files.
+		runtime.GC()
+		runtime.GC()
+	})
+	for _, n := range []string{"demo", "secret"} {
+		if err := searchSvc.IndexRepo(context.Background(), n, true); err != nil {
+			t.Fatal(err)
+		}
+	}
 	s, err := New(Options{
+		Search:   searchSvc,
 		Archives: archives,
 		Repos:    repos,
 		Git:      &githost.Service{Repos: repos, Bus: bus, Log: logger},
@@ -447,4 +472,33 @@ func TestDownloads(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "c", "page.html")); err != nil {
 		t.Error("bundle clone lacks page.html")
 	}
+}
+
+func TestSearchPages(t *testing.T) {
+	f := newFixture(t)
+	// The secret repo gets a file too, so we can check it stays hidden.
+	populate(t, f.repos.Path("secret"))
+
+	var body string
+	for range 100 { // the searcher loads new shards asynchronously
+		_, body = f.get(t, "/search?q=println")
+		if strings.Contains(body, "main.go") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	expect(t, body, `href="/repo/demo/blob/main.go?h=main#L3"`, "<mark>println</mark>", "1 file")
+	reject(t, body, "/repo/secret/") // unlisted: not in global search
+
+	_, body = f.get(t, "/repo/demo/search?q=println")
+	expect(t, body, "<mark>println</mark>", `aria-current="page">Search`)
+
+	res, body := f.get(t, "/search?q=foo(")
+	if res.StatusCode != 400 {
+		t.Errorf("bad query: status %d", res.StatusCode)
+	}
+	expect(t, body, "bad query")
+
+	_, body = f.get(t, "/search")
+	expect(t, body, "query syntax")
 }

@@ -14,6 +14,7 @@
   <a href="{{.URL "commits" ""}}"{{if eq .Tab "commits"}} aria-current="page"{{end}}>Commits</a>
   <a href="/repo/{{.Repo.Name}}/refs"{{if eq .Tab "refs"}} aria-current="page"{{end}}>Branches &amp; tags</a>
   <a href="/repo/{{.Repo.Name}}/log"{{if eq .Tab "log"}} aria-current="page"{{end}}>Log</a>
+  <a href="/repo/{{.Repo.Name}}/search"{{if eq .Tab "search"}} aria-current="page"{{end}}>Search</a>
 </nav>
 {{end}}
 

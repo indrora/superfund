@@ -52,8 +52,10 @@ type Options struct {
 	Store  *store.Store // optional: caches tree last-change lookups
 	// Archives caches snapshots and bundles; nil builds them every time.
 	Archives *archive.Cache
-	Config   func() *config.Config
-	Log      *log.Logger
+	// Search answers code searches; nil turns the search pages off.
+	Search Searcher
+	Config func() *config.Config
+	Log    *log.Logger
 }
 
 // Server is the web UI.
@@ -95,6 +97,7 @@ func New(opts Options) (*Server, error) {
 	e.GET("/", s.index)
 	e.HEAD("/", s.index)
 	e.GET("/log", s.globalLog)
+	e.GET("/search", s.globalSearch)
 	e.GET("/static/*file", s.static)
 	e.GET("/favicon.ico", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	e.GET("/robots.txt", func(c *gin.Context) {
@@ -202,6 +205,7 @@ func (s *Server) static(c *gin.Context) {
 //	/repo/NAME/commit/SHA                 one commit
 //	/repo/NAME/refs                       branches and tags
 //	/repo/NAME/log                        event log
+//	/repo/NAME/search?q=                  code search in one repo
 //	/repo/NAME/snapshot/NAME-REF.zip      snapshot (.zip or .tar.gz)
 //	/repo/NAME.bundle                     git bundle
 func (s *Server) dispatch(c *gin.Context) {
@@ -278,6 +282,8 @@ func (s *Server) dispatch(c *gin.Context) {
 		s.refs(c, name)
 	case "log":
 		s.repoLog(c, name)
+	case "search":
+		s.repoSearch(c, name)
 	default:
 		s.notFound(c, "No such page.")
 	}

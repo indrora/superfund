@@ -1,0 +1,55 @@
+{{define "content"}}
+{{if .PerRepo}}{{template "repohead" .}}{{else}}<h1 class="pagetitle">Search</h1>{{end}}
+
+<form class="searchform" method="get" action="{{if .PerRepo}}/repo/{{.Repo.Name}}/search{{else}}/search{{end}}">
+  <input type="search" name="q" value="{{.Query}}" placeholder="{{if .PerRepo}}Search {{.Repo.Name}}{{else}}Search all repositories{{end}}" aria-label="Query" autofocus>
+  <button class="button primary" type="submit">Search</button>
+</form>
+
+{{if .Disabled}}
+  <div class="box blank">Search is not available on this server.</div>
+{{else if .Error}}
+  <div class="box blank error-msg">{{.Error}}</div>
+{{else if .Results}}
+  <p class="muted resultstats">
+    {{plural .Results.FileCount "file" "files"}}, {{plural .Results.MatchCount "match" "matches"}}
+    {{- if .Results.Truncated}} (showing the first {{len .Results.Files}}; refine the query for more){{end}}
+  </p>
+  {{range $f := .Results.Files}}
+  <section class="box result">
+    <header class="filehead">
+      {{if not $.PerRepo}}<a href="/repo/{{$f.Repo}}"><strong>{{$f.Repo}}</strong></a> /{{end}}
+      <a href="{{$.ResultURL $f 0}}">{{$f.Path}}</a>
+      <span class="spacer"></span>
+      {{with $f.Language}}<span class="muted">{{.}}</span>{{end}}
+      {{range $f.Branches}}<span class="badge">{{.}}</span>{{end}}
+    </header>
+    {{if and $f.NameHit (not $f.Chunks)}}<p class="blank">The file name matches.</p>{{end}}
+    {{range $i, $ch := $f.Chunks}}
+    <table class="hits{{if $i}} sep{{end}}">
+      {{range $ch.Lines}}
+      <tr>
+        <td class="ln"><a href="{{$.ResultURL $f .Number}}">{{.Number}}</a></td>
+        <td class="text">{{range .Parts}}{{if .Hit}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</td>
+      </tr>
+      {{end}}
+    </table>
+    {{end}}
+  </section>
+  {{else}}
+  <div class="box blank">No results.</div>
+  {{end}}
+{{else}}
+  <div class="box help">
+    <p>Searches use <a href="https://github.com/sourcegraph/zoekt/blob/main/doc/query_syntax.md" rel="noreferrer">zoekt's query syntax</a>. A few examples:</p>
+    <ul>
+      <li><code>needle</code>: the word anywhere</li>
+      <li><code>"exact phrase"</code>, <code>/regexp(s)?/</code>, <code>case:yes Needle</code></li>
+      <li><code>file:\.go$ func main</code>, <code>-file:_test</code>, <code>lang:python</code></li>
+      {{if not .PerRepo}}<li><code>repo:superfund needle</code></li>{{end}}
+      <li><code>branch:main needle</code></li>
+    </ul>
+    <p class="muted">Up to 64 branches and tags per repository are searchable: the default branch first, then the newest.</p>
+  </div>
+{{end}}
+{{end}}

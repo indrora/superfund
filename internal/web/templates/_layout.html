@@ -17,7 +17,11 @@
     <nav>
       <a href="/"{{if eq .Nav "repos"}} aria-current="page"{{end}}>Repositories</a>
       <a href="/log"{{if eq .Nav "log"}} aria-current="page"{{end}}>Log</a>
+      <a href="/search"{{if eq .Nav "search"}} aria-current="page"{{end}}>Search</a>
     </nav>
+    <form class="sitesearch" method="get" action="/search" role="search">
+      <input type="search" name="q" placeholder="Search code…" aria-label="Search all repositories">
+    </form>
   </div>
 </header>
 <main class="wrap">
