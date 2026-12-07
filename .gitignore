@@ -1,0 +1,10 @@
+# Build output
+/superfund
+/superfund.exe
+/dist/
+
+# Local runtime state (paths from config.example.toml)
+/config.toml
+/my_keys
+/my_keys.bak
+/my_repos/
