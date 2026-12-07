@@ -40,6 +40,7 @@ func parseTemplates() (map[string]*template.Template, error) {
 }
 
 var funcs = template.FuncMap{
+	"asset": assetURL,
 	"short": func(h string) string {
 		if len(h) > 10 {
 			return h[:10]

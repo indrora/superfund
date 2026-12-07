@@ -179,7 +179,13 @@ func (s *Server) logRequests(c *gin.Context) {
 // static serves embedded assets plus the generated chroma stylesheet.
 func (s *Server) static(c *gin.Context) {
 	name := strings.TrimPrefix(c.Param("file"), "/")
-	c.Header("Cache-Control", "public, max-age=3600")
+	// Versioned URLs (see assetURL) never change; anything else must be
+	// revalidated so an upgrade can't leave a stale stylesheet behind.
+	if c.Query("v") == assetVersion() {
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		c.Header("Cache-Control", "no-cache")
+	}
 	if name == "chroma.css" {
 		c.Data(http.StatusOK, "text/css; charset=utf-8", s.chromaCSS)
 		return
