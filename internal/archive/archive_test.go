@@ -22,6 +22,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/indrora/superfund/internal/events"
 )
 
 // testRepo makes a bare repo on disk with one commit: a file, an executable
@@ -310,7 +311,7 @@ func TestCacheDiscardsPartial(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(c.Dir(), "demo", "x.zip")); err == nil {
 		t.Error("partial archive was cached")
 	}
-	if _, n, _ := c.Size(); n != 0 {
+	if _, n := c.Size(); n != 0 {
 		t.Errorf("%d files cached", n)
 	}
 }
@@ -332,8 +333,8 @@ func TestCacheEvicts(t *testing.T) {
 		_ = os.Chtimes(filepath.Join(c.Dir(), "demo", name), old, old)
 	}
 	budget.Store(25)
-	c.evict()
-	total, n, _ := c.Size()
+	c.evict(true)
+	total, n := c.Size()
 	if total > 25 || n != 2 {
 		t.Errorf("after eviction: %d bytes in %d files", total, n)
 	}
@@ -343,10 +344,68 @@ func TestCacheEvicts(t *testing.T) {
 	if err := c.DropRepo("demo"); err != nil {
 		t.Fatal(err)
 	}
-	if _, n, _ := c.Size(); n != 0 {
+	if _, n := c.Size(); n != 0 {
 		t.Error("DropRepo left files")
 	}
 	if _, err := c.path("..", "x"); err == nil {
 		t.Error("path accepted ..")
+	}
+}
+
+// Archives go away with their repo: deleted (functl or a push removing the
+// last branch both publish repo.delete), renamed away, or flushed. Other
+// repos' archives stay, except on a flush of everything.
+func TestCacheListenDrops(t *testing.T) {
+	cases := []struct {
+		name  string
+		typ   string
+		repo  string
+		data  any
+		gone  []string
+		stays []string
+	}{
+		{"delete", events.TypeRepoDelete, "a", events.ChangeData{Note: "trash x"}, []string{"a"}, []string{"b"}},
+		{"rename", events.TypeRepoRename, "c", events.ChangeData{Before: "a", After: "c"}, []string{"a"}, []string{"b"}},
+		{"flush one", "admin.cache.flush", "a", nil, []string{"a"}, []string{"b"}},
+		{"flush all", "admin.cache.flush", "", events.ChangeData{Note: "all repositories"}, []string{"a", "b"}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCache(t, 1<<20)
+			for _, repo := range []string{"a", "b"} {
+				if err := os.MkdirAll(filepath.Join(c.Dir(), repo), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(c.Dir(), repo, "x.zip"), []byte("zip"), 0o640); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bus := events.NewBus(nil, log.New(io.Discard))
+			ch := bus.Subscribe("archive", 4)
+			done := make(chan struct{})
+			go func() { c.Listen(context.Background(), ch); close(done) }()
+			ev, err := events.New(tc.typ, tc.repo, events.SystemActor, tc.data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := bus.Publish(ev); err != nil {
+				t.Fatal(err)
+			}
+			bus.Close() // Listen returns once it has handled the event
+			<-done
+			for _, repo := range tc.gone {
+				if _, err := os.Stat(filepath.Join(c.Dir(), repo)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s's archives survived: %v", repo, err)
+				}
+			}
+			for _, repo := range tc.stays {
+				if _, err := os.Stat(filepath.Join(c.Dir(), repo, "x.zip")); err != nil {
+					t.Errorf("%s's archives were dropped: %v", repo, err)
+				}
+			}
+			if _, err := os.Stat(c.Dir()); err != nil {
+				t.Errorf("cache root removed: %v", err)
+			}
+		})
 	}
 }
