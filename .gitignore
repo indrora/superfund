@@ -12,3 +12,8 @@
 # Justfile dev instance and build output
 /bin/
 /dev/
+
+# Go test binaries (go test -c, profiling)
+*.test
+*.test.exe
+*.prof
