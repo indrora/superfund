@@ -1,13 +1,18 @@
 package app
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/log/v2"
 	"github.com/indrora/superfund/internal/config"
@@ -94,4 +99,67 @@ func TestNewReloadClose(t *testing.T) {
 		t.Fatal("state not persisted")
 	}
 	_ = a2.Close()
+}
+
+// freePort finds a port nothing is listening on. Racy in principle, but
+// config rejects port 0, and nothing else here grabs ports.
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// Run hooks the archive cache to the bus, so a deleted repo's cached
+// archives go too (a push deleting the last branch publishes the same
+// event as functl).
+func TestRunDropsArchivesOnDelete(t *testing.T) {
+	dir := t.TempDir()
+	extra := fmt.Sprintf("[server.ssh]\nhost = \"127.0.0.1\"\nport = %d\n[server.http]\nhost = \"127.0.0.1\"\nport = %d\n",
+		freePort(t), freePort(t))
+	cfg, err := config.Load(writeConfig(t, dir, extra))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(cfg, log.New(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached := filepath.Join(a.Repos.ArchiveCacheDir(), "gone")
+	if err := os.MkdirAll(cached, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cached, "x.zip"), []byte("zip"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- a.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-ran; err != nil {
+			t.Error(err)
+		}
+		_ = a.Close()
+	}()
+
+	ev, err := events.New(events.TypeRepoDelete, "gone", events.SystemActor, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run subscribes a moment after it starts; publish until it's listening.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		_, _ = a.Bus.Publish(ev)
+		time.Sleep(20 * time.Millisecond)
+		if _, err := os.Stat(cached); errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("deleted repo's archives are still cached")
+		}
+	}
 }

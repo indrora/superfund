@@ -61,6 +61,8 @@ type App struct {
 	Hooks   *hooks.Service
 	Functl  *functl.Functl
 
+	archives *archive.Cache
+
 	started time.Time
 
 	cfg    atomic.Pointer[config.Config]
@@ -176,7 +178,7 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 	if err != nil {
 		return nil, err
 	}
-	archives, err := archive.NewCache(a.Repos.ArchiveCacheDir(), a.Repos.TmpDir(),
+	a.archives, err = archive.NewCache(a.Repos.ArchiveCacheDir(), a.Repos.TmpDir(),
 		func() int64 { return int64(a.Config().Cache.ArchiveMax) }, logger.WithPrefix("archive"))
 	if err != nil {
 		return nil, err
@@ -186,7 +188,7 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 		Git:      a.Git,
 		Events:   a.Events,
 		Store:    a.Store,
-		Archives: archives,
+		Archives: a.archives,
 		Search:   a.Search,
 		MirrorInfo: func(name string) (web.MirrorInfo, bool) {
 			m, ok := a.Config().FindMirror(name)
@@ -299,6 +301,8 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	a.goLoop(func() { a.Store.RunGC(ctx, gcInterval) })
 	a.goLoop(func() { a.Search.Run(ctx) })
+	archiveEvents := a.Bus.Subscribe("archive", 64)
+	a.goLoop(func() { a.archives.Listen(ctx, archiveEvents) })
 	a.goLoop(func() { a.Mirrors.Run(ctx) })
 	a.goLoop(func() { a.Hooks.Run(ctx) })
 	a.goLoop(func() { a.purgeLoop(ctx) })
