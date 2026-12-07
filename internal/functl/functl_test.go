@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"charm.land/log/v2"
+	"github.com/indrora/superfund/internal/archive"
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/githost"
@@ -356,5 +357,52 @@ func TestInUse(t *testing.T) {
 	other := errors.New("boom")
 	if got := inUse("x", other); got != other {
 		t.Errorf("inUse(other) = %v", got)
+	}
+}
+
+// cache flush removes built archives before it says "flushed": the fixture
+// has no bus listener, so only a synchronous drop empties the directories.
+func TestCacheFlushDropsArchivesNow(t *testing.T) {
+	fx := newFixture(t)
+	fx.ok("repo", "create", "a")
+	dir := t.TempDir()
+	cache, err := archive.NewCache(filepath.Join(dir, "archives"), filepath.Join(dir, "tmp"),
+		func() int64 { return 1 << 20 }, log.New(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.b.Archives = cache
+	fx.f = New(fx.b)
+	put := func(repoName string) string {
+		t.Helper()
+		p := filepath.Join(cache.Dir(), repoName, "abc.zip")
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("zip"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	a, b := put("a"), put("b")
+	if out := fx.ok("cache", "flush", "a"); strings.Contains(out, "later") || strings.Contains(out, "background") {
+		t.Errorf("flush a said %q", out)
+	}
+	if _, err := os.Stat(a); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a's archive survived the flush: %v", err)
+	}
+	if _, err := os.Stat(b); err != nil {
+		t.Fatalf("flushing a removed b's archive: %v", err)
+	}
+	fx.ok("cache", "flush")
+	if _, err := os.Stat(b); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("b's archive survived the full flush: %v", err)
+	}
+
+	// Without a cache handle the message doesn't claim the files are gone.
+	fx.b.Archives = nil
+	fx.f = New(fx.b)
+	if out := fx.ok("cache", "flush"); !strings.Contains(out, "archives are removed in the background") {
+		t.Errorf("flush without a cache said %q", out)
 	}
 }

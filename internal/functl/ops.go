@@ -328,14 +328,32 @@ func cacheFlush(c *call) error {
 		if err := c.b.Store.DropPrefix(store.PrefixRepoCache(m.Name)...); err != nil {
 			return err
 		}
+		archives := c.flushArchives(func(a ArchiveCache) error { return a.DropRepo(m.Name) })
 		c.publish(events.TypeAdminCacheFlush, m.Name, nil)
-		c.printf("flushed the cache for %s\n", m.Name)
+		c.printf("flushed the cache for %s%s\n", m.Name, archives)
 		return nil
 	}
 	if err := c.b.Store.DropPrefix(store.PrefixCache); err != nil {
 		return err
 	}
+	archives := c.flushArchives(ArchiveCache.Flush)
 	c.publish(events.TypeAdminCacheFlush, "", events.ChangeData{Note: "all repositories"})
-	c.printf("flushed the cache for all repositories\n")
+	c.printf("flushed the cache for all repositories%s\n", archives)
 	return nil
+}
+
+// flushArchives drops built archives now, so "flushed" is true when it is
+// printed, and returns a note for the message when some are left. The
+// flush event published afterwards drops them again; that is harmless.
+func (c *call) flushArchives(drop func(ArchiveCache) error) string {
+	if c.b.Archives == nil {
+		return "; archives are removed in the background"
+	}
+	if err := drop(c.b.Archives); err != nil {
+		// On Windows a file being downloaded can't be removed; eviction
+		// reclaims it later. The error names server paths: log it only.
+		c.b.Log.Warn("cache flush: could not remove every archive", "err", err)
+		return "; some archives are in use and are removed later"
+	}
+	return ""
 }

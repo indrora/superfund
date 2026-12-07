@@ -47,6 +47,15 @@ type Backend struct {
 	Mirrors Mirrorer
 	// Hooks runs post-push hooks; only its queue depth is shown. May be nil.
 	Hooks interface{ QueueDepth() int }
+	// Archives is the archive cache; `cache flush` empties it before it
+	// reports. May be nil: the flush event still drops archives, later.
+	Archives ArchiveCache
+}
+
+// ArchiveCache is the part of the archive cache functl flushes.
+type ArchiveCache interface {
+	Flush() error
+	DropRepo(repo string) error
 }
 
 // Functl runs admin commands.
