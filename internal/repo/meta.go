@@ -1,8 +1,11 @@
 package repo
 
 import (
+	"errors"
 	"fmt"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/indrora/superfund/internal/config"
 )
@@ -25,6 +28,29 @@ func ParseVisibility(s string) (Visibility, error) {
 		return v, nil
 	}
 	return "", fmt.Errorf("visibility must be %q or %q, not %q", Public, Unlisted, s)
+}
+
+// MaxDescription is the longest description accepted, in characters.
+const MaxDescription = 500
+
+// ValidateDescription refuses descriptions that can't be shown safely: they
+// end up in admins' terminals (functl) and in web pages and titles, so only
+// one line of printable, valid UTF-8 is allowed. Control characters would
+// let whoever sets a description drive an admin's terminal with escape
+// sequences; bidi controls would let it disguise what it says.
+func ValidateDescription(s string) error {
+	if !utf8.ValidString(s) {
+		return errors.New("description is not valid UTF-8")
+	}
+	if n := utf8.RuneCountInString(s); n > MaxDescription {
+		return fmt.Errorf("description is %d characters, longer than %d", n, MaxDescription)
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return fmt.Errorf("description must be one line of printable text (found %U)", r)
+		}
+	}
+	return nil
 }
 
 // HookOverrides are per-repo hook settings (functl repo hooks). Nil fields

@@ -1,7 +1,6 @@
 package functl
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"strings"
@@ -196,13 +195,8 @@ func repoDescribe(c *call) error {
 	if err != nil {
 		return err
 	}
+	// repo.Manager refuses multi-line, control-character and overlong text.
 	text := strings.TrimSpace(strings.Join(c.args[1:], " "))
-	if strings.ContainsAny(text, "\r\n") {
-		return errors.New("description must be one line")
-	}
-	if len(text) > 500 {
-		return errors.New("description is longer than 500 characters")
-	}
 	return c.update(m.Name, events.TypeRepoSet, "description", func(m *repo.Meta) (string, string, error) {
 		before := m.Description
 		m.Description = text

@@ -178,6 +178,11 @@ func TestRepoLifecycle(t *testing.T) {
 		t.Fatalf("meta = %+v %v", m, err)
 	}
 	fx.fail(1, "already exists", "repo", "create", "junk")
+	fx.fail(1, "printable", "repo", "create", "evil", "--description", "hi\x1b[2Jthere")
+	if fx.b.Repos.Exists("evil") {
+		t.Fatal("repo created despite a refused description")
+	}
+	fx.fail(1, "printable", "repo", "describe", "junk", "hi\x1b[2Jthere")
 	fx.fail(1, "configured mirror", "repo", "create", "upstream")
 
 	fx.ok("repo", "describe", "junk", "a", "longer", "--description-like", "text")

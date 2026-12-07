@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -91,6 +92,33 @@ func TestUpdate(t *testing.T) {
 	}
 	if got, _ := m.Get("r"); !got.Locked || got.Visibility != Unlisted {
 		t.Fatalf("persisted = %+v", got)
+	}
+}
+
+// Descriptions reach admins' terminals and web pages, so control
+// characters (escape sequences above all) must never be stored.
+func TestDescriptionValidation(t *testing.T) {
+	m := newManager(t)
+	bad := []string{
+		"evil\x1b]0;pwned\x07",
+		"two\nlines",
+		"csi\u009b2J",
+		"bidi‮txt",
+		"bad utf8 \xff",
+		strings.Repeat("x", MaxDescription+1),
+	}
+	for _, d := range bad {
+		if _, err := m.Create("r", CreateOptions{Description: d}); err == nil {
+			t.Fatalf("Create accepted description %q", d)
+		}
+	}
+	if _, err := m.Create("r", CreateOptions{Description: strings.Repeat("é", MaxDescription)}); err != nil {
+		t.Fatalf("Create refused a %d-character description: %v", MaxDescription, err)
+	}
+	for _, d := range bad {
+		if _, err := m.Update("r", func(mt *Meta) error { mt.Description = d; return nil }); err == nil {
+			t.Fatalf("Update accepted description %q", d)
+		}
 	}
 }
 
