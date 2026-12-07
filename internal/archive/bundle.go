@@ -15,6 +15,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/revlist"
 	"github.com/go-git/go-git/v5/plumbing/storer"
+
+	"github.com/indrora/superfund/internal/gitutil"
 )
 
 // BundleRef is one ref recorded in a bundle.
@@ -52,9 +54,9 @@ func BundleRefs(st storer.Storer, only plumbing.ReferenceName) ([]BundleRef, err
 		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	if head, err := st.Reference(plumbing.HEAD); err == nil && head.Type() == plumbing.SymbolicReference {
+	if target := gitutil.HeadTarget(st); target != "" {
 		for _, r := range out {
-			if r.Name == head.Target() {
+			if r.Name == target {
 				out = append([]BundleRef{{Name: plumbing.HEAD, Hash: r.Hash}}, out...)
 				break
 			}

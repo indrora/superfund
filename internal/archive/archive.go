@@ -7,15 +7,15 @@ import (
 	"archive/zip"
 	"compress/gzip"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"strings"
 
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+
+	"github.com/indrora/superfund/internal/gitutil"
 )
 
 // Format is a snapshot format.
@@ -48,68 +48,12 @@ func (f Format) ContentType() string {
 	return "application/gzip"
 }
 
-// entry is one thing to put in a snapshot.
-type entry struct {
-	path   string // relative to the snapshot root
-	mode   filemode.FileMode
-	blob   *object.Blob // nil for directories
-	target string       // symlink target
-}
-
-// walk visits every directory, file and symlink in the tree, in tree order.
-// Submodules are skipped: their content isn't in this repository.
-func walk(ctx context.Context, tree *object.Tree, fn func(entry) error) error {
-	if tree == nil {
-		return errors.New("archive: nil tree")
-	}
-	w := object.NewTreeWalker(tree, true, nil)
-	defer w.Close()
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		name, te, err := w.Next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		e := entry{path: name, mode: te.Mode}
-		switch te.Mode {
-		case filemode.Submodule:
-			continue
-		case filemode.Dir:
-		default:
-			// TreeEntryFile only uses the root tree's object storer, so it
-			// works for entries of nested trees too.
-			f, err := tree.TreeEntryFile(&te)
-			if err != nil {
-				return fmt.Errorf("archive: %s: %w", name, err)
-			}
-			b := f.Blob
-			e.blob = &b
-			if te.Mode == filemode.Symlink {
-				t, err := readAll(e.blob, 4096)
-				if err != nil {
-					return err
-				}
-				e.target = string(t)
-			}
-		}
-		if err := fn(e); err != nil {
-			return err
-		}
-	}
-}
-
-func readAll(b *object.Blob, limit int64) ([]byte, error) {
-	r, err := b.Reader()
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	return io.ReadAll(io.LimitReader(r, limit))
+// snapshotName is an entry's name inside the archive. Tree paths have
+// already passed names.CheckTreePath, so they can't climb out of prefix; the
+// name is joined by hand rather than with path.Join, which would clean
+// (and so hide) anything odd instead of keeping it under prefix.
+func snapshotName(prefix string, e gitutil.Entry) string {
+	return strings.TrimSuffix(prefix, "/") + "/" + e.Path
 }
 
 // perm maps a git mode to the permission bits archives conventionally use.
@@ -137,30 +81,38 @@ func WriteZip(ctx context.Context, w io.Writer, c *object.Commit, prefix string)
 		return err
 	}
 	when := c.Committer.When
-	err = walk(ctx, tree, func(e entry) error {
-		h := &zip.FileHeader{Name: path.Join(prefix, e.path), Modified: when}
+	err = gitutil.WalkTree(ctx, tree, func(e gitutil.Entry) error {
+		h := &zip.FileHeader{Name: snapshotName(prefix, e), Modified: when}
 		switch {
-		case e.blob == nil:
+		case e.IsDir():
 			h.Name += "/"
-			h.SetMode(os.ModeDir | perm(e.mode))
+			h.SetMode(os.ModeDir | perm(e.Mode))
 			_, err := zw.CreateHeader(h)
 			return err
-		case e.mode == filemode.Symlink:
-			h.SetMode(os.ModeSymlink | perm(e.mode))
+		case e.IsSymlink():
+			target, err := e.LinkTarget()
+			if err != nil {
+				return err
+			}
+			h.SetMode(os.ModeSymlink | perm(e.Mode))
 			fw, err := zw.CreateHeader(h)
 			if err != nil {
 				return err
 			}
-			_, err = io.WriteString(fw, e.target)
+			_, err = io.WriteString(fw, target)
 			return err
 		default:
+			blob, err := e.Blob()
+			if err != nil {
+				return err
+			}
 			h.Method = zip.Deflate
-			h.SetMode(perm(e.mode))
+			h.SetMode(perm(e.Mode))
 			fw, err := zw.CreateHeader(h)
 			if err != nil {
 				return err
 			}
-			return copyBlob(fw, e.blob)
+			return gitutil.CopyBlob(fw, blob)
 		}
 	})
 	if err != nil {
@@ -187,22 +139,30 @@ func WriteTarGz(ctx context.Context, w io.Writer, c *object.Commit, prefix strin
 	}); err != nil {
 		return err
 	}
-	err = walk(ctx, tree, func(e entry) error {
-		h := &tar.Header{Name: path.Join(prefix, e.path), ModTime: when, Mode: int64(perm(e.mode)),
+	err = gitutil.WalkTree(ctx, tree, func(e gitutil.Entry) error {
+		h := &tar.Header{Name: snapshotName(prefix, e), ModTime: when, Mode: int64(perm(e.Mode)),
 			Uname: "root", Gname: "root", Format: tar.FormatPAX}
 		switch {
-		case e.blob == nil:
+		case e.IsDir():
 			h.Typeflag, h.Name = tar.TypeDir, h.Name+"/"
 			return tw.WriteHeader(h)
-		case e.mode == filemode.Symlink:
-			h.Typeflag, h.Linkname = tar.TypeSymlink, e.target
+		case e.IsSymlink():
+			target, err := e.LinkTarget()
+			if err != nil {
+				return err
+			}
+			h.Typeflag, h.Linkname = tar.TypeSymlink, target
 			return tw.WriteHeader(h)
 		default:
-			h.Typeflag, h.Size = tar.TypeReg, e.blob.Size
+			blob, err := e.Blob()
+			if err != nil {
+				return err
+			}
+			h.Typeflag, h.Size = tar.TypeReg, blob.Size
 			if err := tw.WriteHeader(h); err != nil {
 				return err
 			}
-			return copyBlob(tw, e.blob)
+			return gitutil.CopyBlob(tw, blob)
 		}
 	})
 	if err != nil {
@@ -223,14 +183,4 @@ func WriteSnapshot(ctx context.Context, w io.Writer, f Format, c *object.Commit,
 		return WriteTarGz(ctx, w, c, prefix)
 	}
 	return fmt.Errorf("archive: unknown format %q", f)
-}
-
-func copyBlob(w io.Writer, b *object.Blob) error {
-	r, err := b.Reader()
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	_, err = io.Copy(w, r)
-	return err
 }

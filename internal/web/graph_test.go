@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"sort"
@@ -116,7 +117,7 @@ func TestGraphMergeAndFork(t *testing.T) {
 	// 0 ← 1 ← 3(merge 1,2)
 	//   ↖ 2 ↙
 	r, h := dag(t, [][]int{{}, {0}, {0}, {1, 2}})
-	rows, more, err := graphPage(r, []plumbing.Hash{h[3]}, 0, 50, nil)
+	rows, more, err := graphPage(context.Background(), r, []plumbing.Hash{h[3]}, 0, 50, nil)
 	if err != nil || more {
 		t.Fatal(err, more)
 	}
@@ -168,7 +169,7 @@ func TestGraphRandomDAG(t *testing.T) {
 				tips = append(tips, h[i])
 			}
 		}
-		rows, _, err := graphPage(r, tips, 0, 1000, nil)
+		rows, _, err := graphPage(context.Background(), r, tips, 0, 1000, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -191,7 +192,7 @@ func TestGraphRandomDAG(t *testing.T) {
 		}
 
 		// Paging gives the same rows as one long page.
-		p2, more, _ := graphPage(r, tips, 20, 20, nil)
+		p2, more, _ := graphPage(context.Background(), r, tips, 20, 20, nil)
 		if !more || len(p2) != 20 {
 			t.Fatalf("page 2: %d rows, more=%v", len(p2), more)
 		}

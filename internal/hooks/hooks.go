@@ -23,6 +23,7 @@ import (
 
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/gitutil"
 	"github.com/indrora/superfund/internal/repo"
 )
 
@@ -339,7 +340,7 @@ func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *scr
 	}
 	defer removeAll(dir, s.log)
 
-	err := checkout(tree, dir)
+	err := checkout(ctx, tree, dir)
 	if err == nil {
 		err = handOver(dir, cred)
 	}
@@ -422,31 +423,13 @@ func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *scr
 }
 
 // treeOf resolves the job's new sha to a tree, peeling annotated tags.
-// A tag of a blob or a tree-less object gives (nil, nil).
+// A tag of a blob gives (nil, nil).
 func (s *Service) treeOf(j job) (*object.Tree, error) {
 	r, err := s.opts.Repos.Open(j.repo)
 	if err != nil {
 		return nil, err
 	}
-	obj, err := r.Object(plumbing.AnyObject, plumbing.NewHash(j.cmd.New))
-	if err != nil {
-		return nil, err
-	}
-	for range 16 { // tags of tags, bounded
-		switch o := obj.(type) {
-		case *object.Commit:
-			return o.Tree()
-		case *object.Tree:
-			return o, nil
-		case *object.Tag:
-			if obj, err = o.Object(); err != nil {
-				return nil, err
-			}
-		default:
-			return nil, nil
-		}
-	}
-	return nil, errors.New("tag chain too long")
+	return gitutil.PeelToTree(r.Storer, plumbing.NewHash(j.cmd.New))
 }
 
 func (s *Service) skip(j job, path, reason string) {

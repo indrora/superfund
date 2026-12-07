@@ -19,10 +19,11 @@ import (
 	"strings"
 
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
 	"github.com/go-git/go-git/v5/plumbing/storer"
+
+	"github.com/indrora/superfund/internal/gitutil"
 )
 
 // Agent is the agent= capability value Superfund advertises.
@@ -64,7 +65,7 @@ func advertisement(st storer.Storer, caps *capability.List, head bool) (*packp.A
 		ar.References[r.Name().String()] = r.Hash()
 		tips[r.Hash()] = true
 		if r.Name().IsTag() {
-			if peeled, ok := peel(st, r.Hash()); ok {
+			if peeled, err := gitutil.PeelHash(st, r.Hash()); err == nil && peeled != r.Hash() {
 				ar.Peeled[r.Name().String()] = peeled
 				tips[peeled] = true
 			}
@@ -76,7 +77,7 @@ func advertisement(st storer.Storer, caps *capability.List, head bool) (*packp.A
 	}
 
 	if head {
-		if target, h, ok := resolveHEAD(st); ok {
+		if target, h, ok := gitutil.ResolveHEAD(st); ok {
 			ar.Head = &h
 			if err := caps.Add(capability.SymRef, "HEAD:"+target.String()); err != nil {
 				return nil, nil, err
@@ -84,34 +85,6 @@ func advertisement(st storer.Storer, caps *capability.List, head bool) (*packp.A
 		}
 	}
 	return ar, tips, nil
-}
-
-// peel follows annotated tags to the object they finally point at. ok is
-// false if h isn't a tag object (lightweight tags need no peeling).
-func peel(st storer.EncodedObjectStorer, h plumbing.Hash) (plumbing.Hash, bool) {
-	cur := h
-	for range 16 { // tags of tags are legal; loops are not
-		tag, err := object.GetTag(st, cur)
-		if err != nil {
-			break
-		}
-		cur = tag.Target
-	}
-	return cur, cur != h
-}
-
-// resolveHEAD returns HEAD's symbolic target and its hash, if the target
-// exists. An unborn HEAD (empty repo) gives ok=false.
-func resolveHEAD(st storer.ReferenceStorer) (plumbing.ReferenceName, plumbing.Hash, bool) {
-	ref, err := st.Reference(plumbing.HEAD)
-	if err != nil || ref.Type() != plumbing.SymbolicReference {
-		return "", plumbing.ZeroHash, false
-	}
-	target, err := st.Reference(ref.Target())
-	if err != nil || target.Type() != plumbing.HashReference {
-		return "", plumbing.ZeroHash, false
-	}
-	return ref.Target(), target.Hash(), true
 }
 
 // parseCaps splits a client's capability string ("side-band-64k agent=x").

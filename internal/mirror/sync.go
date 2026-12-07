@@ -20,6 +20,7 @@ import (
 
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/gitutil"
 	"github.com/indrora/superfund/internal/gitproto"
 )
 
@@ -394,11 +395,7 @@ func upstreamHead(advertised []*plumbing.Reference) string {
 // exists here (§11.2 step 6). Otherwise HEAD is left alone, unless it
 // dangles and there is an obvious replacement.
 func (s *syncer) syncHEAD(advertised []*plumbing.Reference, up map[string]plumbing.Hash) error {
-	cur, err := s.st.Reference(plumbing.HEAD)
-	var curTarget plumbing.ReferenceName
-	if err == nil && cur.Type() == plumbing.SymbolicReference {
-		curTarget = cur.Target()
-	}
+	curTarget := gitutil.HeadTarget(s.st)
 	target := upstreamHead(advertised)
 	if target == "" {
 		if _, ok := s.get(curTarget.String()); ok {

@@ -293,7 +293,7 @@ func (s *Server) findReadme(data *treePage, commit *object.Commit, dir string) {
 	if best == nil || best.Size > maxBlobView {
 		return
 	}
-	content, _, _, err := readBlob(commit, best.Path, maxBlobView)
+	content, _, err := readBlob(commit, best.Path, maxBlobView)
 	if err != nil || content == nil || render.IsBinary(content) {
 		return
 	}
@@ -360,7 +360,7 @@ func (s *Server) blob(c *gin.Context, name, rawPath string) {
 		c.Redirect(http.StatusFound, page.URL("tree", fpath))
 		return
 	}
-	content, size, _, err := readBlob(commit, fpath, maxBlobView)
+	content, size, err := readBlob(commit, fpath, maxBlobView)
 	if errors.Is(err, errNoPath) {
 		s.notFound(c, "No such file at "+page.Rev.Name+".")
 		return
@@ -556,7 +556,7 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 		}
 	}
 	data.RowH = graphRowH
-	data.Graph, data.More, err = graphPage(r, tips, skip, commitsPerPage, refLabels(branches, tags))
+	data.Graph, data.More, err = graphPage(c.Request.Context(), r, tips, skip, commitsPerPage, refLabels(branches, tags))
 	if err != nil {
 		s.serverError(c, err)
 		return

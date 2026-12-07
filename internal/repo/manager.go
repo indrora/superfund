@@ -23,6 +23,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/indrora/superfund/internal/kmutex"
+	"github.com/indrora/superfund/internal/gitutil"
 	"github.com/indrora/superfund/internal/names"
 	"github.com/indrora/superfund/internal/store"
 )
@@ -258,14 +259,11 @@ func (m *Manager) HEAD(name string) (plumbing.ReferenceName, error) {
 	if err != nil {
 		return "", err
 	}
-	ref, err := r.Storer.Reference(plumbing.HEAD)
-	if err != nil {
-		return "", err
+	target := gitutil.HeadTarget(r.Storer)
+	if target == "" {
+		return "", fmt.Errorf("repo %s: HEAD is missing or detached", name)
 	}
-	if ref.Type() != plumbing.SymbolicReference {
-		return "", fmt.Errorf("repo %s: HEAD is detached", name)
-	}
-	return ref.Target(), nil
+	return target, nil
 }
 
 // BumpRefGen increments the repo's ref generation, invalidating every

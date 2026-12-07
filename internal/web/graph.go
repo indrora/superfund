@@ -6,8 +6,7 @@ package web
 // the CSP needs no inline styles.
 
 import (
-	"container/heap"
-	"errors"
+	"context"
 	"fmt"
 	"strings"
 
@@ -15,6 +14,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 
+	"github.com/indrora/superfund/internal/gitutil"
 	"github.com/indrora/superfund/internal/sigs"
 )
 
@@ -169,121 +169,22 @@ func (g *grapher) row(c *object.Commit) graphRow {
 	return r
 }
 
-// --- walking several tips at once ---
-
-// commitHeap orders commits newest first by committer time, like
-// `git log --date-order` without the topological guarantee.
-type commitHeap []*object.Commit
-
-func (h commitHeap) Len() int { return len(h) }
-func (h commitHeap) Less(i, j int) bool {
-	ti, tj := h[i].Committer.When, h[j].Committer.When
-	if ti.Equal(tj) {
-		return h[i].Hash.String() < h[j].Hash.String()
-	}
-	return ti.After(tj)
-}
-func (h commitHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *commitHeap) Push(x any)   { *h = append(*h, x.(*object.Commit)) }
-func (h *commitHeap) Pop() any {
-	old := *h
-	c := old[len(old)-1]
-	*h = old[:len(old)-1]
-	return c
-}
-
-var errStopWalk = errors.New("stop")
-
-// walkCommits visits every commit reachable from tips once, newest first.
-// fn returns errStopWalk to stop early.
-func walkCommits(r *git.Repository, tips []plumbing.Hash, fn func(*object.Commit) error) error {
-	seen := map[plumbing.Hash]bool{}
-	h := &commitHeap{}
-	push := func(hash plumbing.Hash) {
-		if seen[hash] {
-			return
-		}
-		seen[hash] = true
-		c, err := r.CommitObject(hash)
-		if err != nil {
-			return // a missing parent (shallow history): nothing to show
-		}
-		heap.Push(h, c)
-	}
-	for _, t := range tips {
-		push(t)
-	}
-	for h.Len() > 0 {
-		c := heap.Pop(h).(*object.Commit)
-		if err := fn(c); err != nil {
-			if errors.Is(err, errStopWalk) {
-				return nil
-			}
-			return err
-		}
-		for _, p := range c.ParentHashes {
-			push(p)
-		}
-	}
-	return nil
-}
-
 // graphMargin is how many commits past the page are collected before
 // sorting, so a child with an older (or equal) timestamp than its parent
 // still sorts above it.
 const graphMargin = 500
 
-// topoOrder sorts commits so every child comes before its parents (among
-// the commits given), newest first where the DAG allows: git's
-// --date-order. Committer time alone isn't enough: scripted commits share
-// timestamps and clocks skew.
-func topoOrder(commits []*object.Commit) []*object.Commit {
-	in := make(map[plumbing.Hash]int, len(commits))
-	byHash := make(map[plumbing.Hash]*object.Commit, len(commits))
-	for _, c := range commits {
-		byHash[c.Hash] = c
-	}
-	for _, c := range commits {
-		for _, p := range c.ParentHashes {
-			if _, ok := byHash[p]; ok {
-				in[p]++
-			}
-		}
-	}
-	ready := &commitHeap{}
-	for _, c := range commits {
-		if in[c.Hash] == 0 {
-			heap.Push(ready, c)
-		}
-	}
-	out := make([]*object.Commit, 0, len(commits))
-	for ready.Len() > 0 {
-		c := heap.Pop(ready).(*object.Commit)
-		out = append(out, c)
-		for _, p := range c.ParentHashes {
-			pc, ok := byHash[p]
-			if !ok {
-				continue
-			}
-			if in[p]--; in[p] == 0 {
-				heap.Push(ready, pc)
-			}
-		}
-	}
-	return out
-}
-
 // graphPage lays out commits reachable from tips and returns the rows for
 // one page. Lanes are computed from the very first commit, so lines carry
 // across page boundaries.
-func graphPage(r *git.Repository, tips []plumbing.Hash, skip, n int, labels map[string][]graphRef) (rows []graphRow, more bool, err error) {
+func graphPage(ctx context.Context, r *git.Repository, tips []plumbing.Hash, skip, n int, labels map[string][]graphRef) (rows []graphRow, more bool, err error) {
 	want := skip + n + graphMargin
 	var window []*object.Commit
 	exhausted := true
-	err = walkCommits(r, tips, func(c *object.Commit) error {
+	err = gitutil.WalkCommits(ctx, r.Storer, tips, nil, func(c *object.Commit) error {
 		if len(window) >= want {
 			exhausted = false
-			return errStopWalk
+			return gitutil.ErrStop
 		}
 		window = append(window, c)
 		return nil
@@ -291,7 +192,7 @@ func graphPage(r *git.Repository, tips []plumbing.Hash, skip, n int, labels map[
 	if err != nil {
 		return nil, false, err
 	}
-	order := topoOrder(window)
+	order := gitutil.DateOrder(window)
 	g := newGrapher()
 	for i, c := range order {
 		if i >= skip+n {

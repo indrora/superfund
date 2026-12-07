@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -22,13 +21,13 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/oklog/ulid/v2"
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
 
 	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/gitutil"
 	"github.com/indrora/superfund/internal/store"
 )
 
@@ -65,10 +64,7 @@ func selectRefs(r *git.Repository, max int, mirror bool) (refs []selectedRef, dr
 	if max <= 0 || max > config.ZoektMaxRefs {
 		max = config.ZoektMaxRefs
 	}
-	var headTarget plumbing.ReferenceName
-	if h, err := r.Storer.Reference(plumbing.HEAD); err == nil && h.Type() == plumbing.SymbolicReference {
-		headTarget = h.Target()
-	}
+	headTarget := gitutil.HeadTarget(r.Storer)
 	type cand struct {
 		name string
 		tag  bool
@@ -89,7 +85,7 @@ func selectRefs(r *git.Repository, max int, mirror bool) (refs []selectedRef, dr
 		if mirror && mirrorRefPattern.MatchString(n.Short()) {
 			return nil
 		}
-		c, err := peel(r, ref.Hash())
+		c, err := gitutil.PeelToCommit(r.Storer, ref.Hash())
 		if err != nil {
 			return nil // tag of a non-commit
 		}
@@ -131,24 +127,6 @@ func selectRefs(r *git.Repository, max int, mirror bool) (refs []selectedRef, dr
 		refs = append(refs, selectedRef{Name: c.name, Commit: c.cmt})
 	}
 	return refs, dropped, nil
-}
-
-func peel(r *git.Repository, h plumbing.Hash) (*object.Commit, error) {
-	for range 8 {
-		obj, err := r.Object(plumbing.AnyObject, h)
-		if err != nil {
-			return nil, err
-		}
-		switch o := obj.(type) {
-		case *object.Commit:
-			return o, nil
-		case *object.Tag:
-			h = o.Target
-		default:
-			return nil, errors.New("not a commit")
-		}
-	}
-	return nil, errors.New("tag chain too long")
 }
 
 // docKey identifies a file version: the same blob at the same path in
@@ -193,24 +171,11 @@ func build(ctx context.Context, indexDir, name string, r *git.Repository, refs [
 		if err != nil {
 			return 0, err
 		}
-		w := object.NewTreeWalker(tree, true, nil)
-		for {
-			if err := ctx.Err(); err != nil {
-				w.Close()
-				return 0, err
+		err = gitutil.WalkTree(ctx, tree, func(e gitutil.Entry) error {
+			if !e.IsRegular() {
+				return nil // dirs and symlinks
 			}
-			p, e, err := w.Next()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				w.Close()
-				return 0, err
-			}
-			if e.Mode != filemode.Regular && e.Mode != filemode.Executable && e.Mode != filemode.Deprecated {
-				continue // dirs, symlinks, submodules
-			}
-			k := docKey{path: p, blob: e.Hash}
+			k := docKey{path: e.Path, blob: e.Hash}
 			if _, ok := branches[k]; !ok {
 				order = append(order, k)
 				if sz, err := r.Storer.EncodedObjectSize(e.Hash); err == nil {
@@ -218,8 +183,11 @@ func build(ctx context.Context, indexDir, name string, r *git.Repository, refs [
 				}
 			}
 			branches[k] = append(branches[k], ref.Name)
+			return nil
+		})
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", ref.Name, err)
 		}
-		w.Close()
 	}
 
 	b, err := index.NewBuilder(opts)
@@ -240,7 +208,7 @@ func build(ctx context.Context, indexDir, name string, r *git.Repository, refs [
 				b.Abort()
 				return 0, fmt.Errorf("%s: %w", k.path, err)
 			}
-			content, err := readBlob(blob)
+			content, err := gitutil.ReadBlob(blob, maxFileSize)
 			if err != nil {
 				b.Abort()
 				return 0, fmt.Errorf("%s: %w", k.path, err)
@@ -294,15 +262,6 @@ func removeShards(indexDir, name, keep string) error {
 		}
 	}
 	return errors.Join(errs...)
-}
-
-func readBlob(b *object.Blob) ([]byte, error) {
-	rd, err := b.Reader()
-	if err != nil {
-		return nil, err
-	}
-	defer rd.Close()
-	return io.ReadAll(io.LimitReader(rd, maxFileSize+1))
 }
 
 // dropShards deletes all of a repo's shards.

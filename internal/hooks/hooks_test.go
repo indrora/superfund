@@ -21,6 +21,7 @@ import (
 
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/names"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
 )
@@ -97,19 +98,23 @@ func memTree(t *testing.T, files map[string]file) *object.Tree {
 	return tr
 }
 
-func TestSafePath(t *testing.T) {
-	for _, p := range []string{"a", "a/b.txt", ".superfund/post-push", "a..b"} {
-		if !safePath(p) {
-			t.Errorf("%q refused", p)
+// Trees that are fine for git but unsafe or unportable on disk are refused
+// on every OS alike (names.CheckPortablePath), and nothing is written.
+func TestCheckoutRefusesUnsafeTrees(t *testing.T) {
+	for _, p := range []string{
+		".git/config", ".GIT/hooks/post-checkout", "x/.Git/config", "GIT~1/config",
+		"src/aux.c", "con.txt", "trailing.", "sp ace /x", "a:b",
+	} {
+		tree := memTree(t, map[string]file{p: reg("x"), "ok.txt": reg("y")})
+		dir := t.TempDir()
+		err := checkout(context.Background(), tree, dir)
+		if err == nil {
+			t.Errorf("%q: checked out", p)
+			continue
 		}
-	}
-	for _, p := range []string{"", "/etc", "..", "a/../b", "a//b", "./a", `a\b`, "c:x", "a\x00"} {
-		if safePath(p) {
-			t.Errorf("%q accepted", p)
+		if !errors.Is(err, names.ErrUnsafePath) {
+			t.Errorf("%q: error %v doesn't wrap ErrUnsafePath", p, err)
 		}
-	}
-	if runtime.GOOS == "windows" && safePath("a/.. ") {
-		t.Error(`"a/.. " accepted on Windows`)
 	}
 }
 
@@ -196,7 +201,7 @@ func TestCheckout(t *testing.T) {
 		".superfund/hook": reg("x"),
 	})
 	dir := t.TempDir()
-	if err := checkout(tree, dir); err != nil {
+	if err := checkout(context.Background(), tree, dir); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "a", "b", "c.txt")); err != nil || string(b) != "deep" {
@@ -222,9 +227,9 @@ func TestCheckout(t *testing.T) {
 	_ = evil.Encode(obj)
 	h, _ := st.SetEncodedObject(obj)
 	et, _ := object.GetTree(st, h)
-	// (go-git's walker may refuse it before safePath does; either is fine.)
+	// (go-git's walker may refuse it before CheckTreePath does; either is fine.)
 	evilDir := t.TempDir()
-	if err := checkout(et, evilDir); err == nil {
+	if err := checkout(context.Background(), et, evilDir); err == nil {
 		t.Error("evil tree checked out")
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(evilDir), "x")); err == nil {

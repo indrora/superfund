@@ -3,8 +3,6 @@ package web
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io"
 	"path"
 	"sort"
 	"strings"
@@ -15,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
+	"github.com/indrora/superfund/internal/gitutil"
 	"github.com/indrora/superfund/internal/store"
 )
 
@@ -55,16 +54,11 @@ func resolveRev(r *git.Repository, h string) (*rev, error) {
 	}
 	h = strings.TrimSpace(h)
 	if h == "" {
-		head, err := r.Storer.Reference(plumbing.HEAD)
-		if err != nil {
-			return nil, errEmptyRepo
-		}
-		target := head.Target()
-		ref, err := r.Reference(target, true)
-		if err != nil {
+		target, hash, ok := gitutil.ResolveHEAD(r.Storer)
+		if !ok {
 			return nil, errEmptyRepo // HEAD is unborn
 		}
-		c, err := r.CommitObject(ref.Hash())
+		c, err := gitutil.PeelToCommit(r.Storer, hash)
 		if err != nil {
 			return nil, errEmptyRepo
 		}
@@ -86,7 +80,7 @@ func resolveRev(r *git.Repository, h string) (*rev, error) {
 		if err != nil {
 			continue
 		}
-		c, err := peelToCommit(r, ref.Hash())
+		c, err := gitutil.PeelToCommit(r.Storer, ref.Hash())
 		if err != nil {
 			continue
 		}
@@ -104,7 +98,7 @@ func resolveRev(r *git.Repository, h string) (*rev, error) {
 			}
 			hash = *hp
 		}
-		c, err := peelToCommit(r, hash)
+		c, err := gitutil.PeelToCommit(r.Storer, hash)
 		if err != nil {
 			return nil, errNoRef
 		}
@@ -121,26 +115,6 @@ func isHex(s string) bool {
 		}
 	}
 	return true
-}
-
-// peelToCommit follows annotated tags (a bounded number of levels) to a
-// commit.
-func peelToCommit(r *git.Repository, h plumbing.Hash) (*object.Commit, error) {
-	for range 8 {
-		obj, err := r.Object(plumbing.AnyObject, h)
-		if err != nil {
-			return nil, err
-		}
-		switch o := obj.(type) {
-		case *object.Commit:
-			return o, nil
-		case *object.Tag:
-			h = o.Target
-		default:
-			return nil, fmt.Errorf("%s is a %s, not a commit", h, obj.Type())
-		}
-	}
-	return nil, errors.New("tag chain too long")
 }
 
 // cleanPath normalizes a repo path from a URL: no leading or trailing
@@ -311,21 +285,16 @@ func body(msg string) string {
 
 // readBlob loads a file from c. It returns the content (nil when the file
 // is bigger than limit) and the full size.
-func readBlob(c *object.Commit, p string, limit int64) ([]byte, int64, *object.File, error) {
+func readBlob(c *object.Commit, p string, limit int64) ([]byte, int64, error) {
 	f, err := c.File(p)
 	if err != nil {
-		return nil, 0, nil, errNoPath
+		return nil, 0, errNoPath
 	}
 	if f.Size > limit {
-		return nil, f.Size, f, nil
+		return nil, f.Size, nil
 	}
-	rd, err := f.Reader()
-	if err != nil {
-		return nil, f.Size, f, err
-	}
-	defer rd.Close()
-	b, err := io.ReadAll(io.LimitReader(rd, limit+1))
-	return b, f.Size, f, err
+	b, err := gitutil.ReadBlob(&f.Blob, limit)
+	return b, f.Size, err
 }
 
 // isDir reports whether p is a directory in c.
@@ -352,11 +321,7 @@ type refInfo struct {
 
 // listRefs returns branches (newest first) and tags (newest first).
 func listRefs(r *git.Repository) (branches, tags []refInfo, err error) {
-	head, _ := r.Storer.Reference(plumbing.HEAD)
-	var headTarget plumbing.ReferenceName
-	if head != nil {
-		headTarget = head.Target()
-	}
+	headTarget := gitutil.HeadTarget(r.Storer)
 	iter, err := r.References()
 	if err != nil {
 		return nil, nil, err
@@ -369,7 +334,7 @@ func listRefs(r *git.Repository) (branches, tags []refInfo, err error) {
 		if !n.IsBranch() && !n.IsTag() {
 			return nil
 		}
-		c, err := peelToCommit(r, ref.Hash())
+		c, err := gitutil.PeelToCommit(r.Storer, ref.Hash())
 		if err != nil {
 			return nil // a tag of a tree or blob: skip it
 		}

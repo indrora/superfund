@@ -19,6 +19,7 @@ import (
 	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/gitproto"
+	"github.com/indrora/superfund/internal/gitutil"
 	"github.com/indrora/superfund/internal/keys"
 	"github.com/indrora/superfund/internal/repo"
 )
@@ -118,7 +119,7 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 	}
 
 	// 3. Per-ref rules.
-	head := headTarget(st)
+	head := gitutil.HeadTarget(st)
 	rejected := make([]string, len(cmds))
 	anyAllowed := false
 	for i, c := range cmds {
@@ -155,7 +156,7 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 			return err
 		}
 		st = gr.Storer
-		head = headTarget(st)
+		head = gitutil.HeadTarget(st)
 	}
 
 	// 5. Objects.
@@ -271,7 +272,7 @@ func (s *Service) pushKeys(name string) (*keys.Set, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, h, ok := resolveHEAD(gr.Storer)
+	_, h, ok := gitutil.ResolveHEAD(gr.Storer)
 	if !ok {
 		return nil, nil
 	}
@@ -356,7 +357,7 @@ func kindOf(ctx context.Context, st storer.EncodedObjectStorer, c gitproto.Comma
 // fixHEAD points HEAD at a branch if it is unborn and this push created
 // branches: main first, then master, then the first one pushed (§7.2 step 6).
 func (s *Service) fixHEAD(name string, st storer.ReferenceStorer, results []gitproto.Result) error {
-	if _, _, ok := resolveHEAD(st); ok {
+	if _, _, ok := gitutil.ResolveHEAD(st); ok {
 		return nil
 	}
 	var pick plumbing.ReferenceName
@@ -377,26 +378,4 @@ func (s *Service) fixHEAD(name string, st storer.ReferenceStorer, results []gitp
 		return nil
 	}
 	return s.Repos.SetHEAD(name, pick.Short())
-}
-
-// headTarget is the branch HEAD points at, whether or not it exists yet.
-func headTarget(st storer.ReferenceStorer) plumbing.ReferenceName {
-	ref, err := st.Reference(plumbing.HEAD)
-	if err != nil || ref.Type() != plumbing.SymbolicReference {
-		return ""
-	}
-	return ref.Target()
-}
-
-// resolveHEAD returns HEAD's target and hash if the target exists.
-func resolveHEAD(st storer.ReferenceStorer) (plumbing.ReferenceName, plumbing.Hash, bool) {
-	t := headTarget(st)
-	if t == "" {
-		return "", plumbing.ZeroHash, false
-	}
-	ref, err := st.Reference(t)
-	if err != nil || ref.Type() != plumbing.HashReference {
-		return "", plumbing.ZeroHash, false
-	}
-	return t, ref.Hash(), true
 }
