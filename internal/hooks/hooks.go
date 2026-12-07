@@ -69,11 +69,17 @@ type Service struct {
 	cred    *Credential
 	credErr error
 
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queues map[string][]job // per-repo FIFO
-	busy   map[string]bool  // repo is queued in ready or being run
-	ready  []string         // repos with work, in arrival order
+	// The queue: each repo with work has one goroutine (drain) that runs
+	// its jobs in push order, and slots bounds how many hooks run at once.
+	// slots and runCtx are set once by Run before any job is queued.
+	slots  chan struct{}
+	runCtx context.Context
+	drains sync.WaitGroup
+
+	mu sync.Mutex
+	// queues holds each repo's jobs not yet started. A repo has a key,
+	// possibly with no jobs, exactly while its drain goroutine is alive.
+	queues map[string][]job
 	closed bool
 }
 
@@ -90,8 +96,7 @@ func New(opts Options) (*Service, error) {
 	if opts.LookPath == nil {
 		opts.LookPath = exec.LookPath
 	}
-	s := &Service{opts: opts, log: opts.Log, queues: map[string][]job{}, busy: map[string]bool{}}
-	s.cond = sync.NewCond(&s.mu)
+	s := &Service{opts: opts, log: opts.Log, queues: map[string][]job{}}
 	if cfg := opts.Config(); cfg.Server.Hooks.RunHooks {
 		if _, err := s.credential(cfg.Server.Hooks); err != nil {
 			return nil, err
@@ -121,15 +126,12 @@ func (s *Service) credential(h config.HooksConfig) (*Credential, error) {
 // is read once, at start.
 func (s *Service) Run(ctx context.Context) {
 	ch := s.opts.Bus.Subscribe("hooks", 256)
-	workers := max(s.opts.Config().Server.Hooks.Workers, 1)
+	s.slots = make(chan struct{}, max(s.opts.Config().Server.Hooks.Workers, 1))
+	s.runCtx = ctx
 
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() { s.worker(ctx) })
-	}
 	defer func() {
-		// Stop handing out jobs, take back the ones still queued, and let
-		// the workers finish (a running hook is killed: its ctx is done).
+		// Stop starting jobs, take back the ones still queued, and let the
+		// drains finish (a running hook is killed: its ctx is done).
 		s.mu.Lock()
 		s.closed = true
 		// (A running job was already taken off its queue.)
@@ -137,10 +139,11 @@ func (s *Service) Run(ctx context.Context) {
 		for _, name := range slices.Sorted(maps.Keys(s.queues)) {
 			left = append(left, s.queues[name]...)
 		}
-		s.queues, s.ready = map[string][]job{}, nil
-		s.cond.Broadcast()
+		s.queues = map[string][]job{}
 		s.mu.Unlock()
-		wg.Wait()
+		// No drain can start after closed is set (enqueue checks it under
+		// mu), so this Wait can't race with drains.Go.
+		s.drains.Wait()
 		// Queued work is recorded, not silently dropped.
 		for _, j := range left {
 			s.skip(j, "", shuttingDown)
@@ -199,68 +202,61 @@ func (s *Service) enqueue(j job) {
 	}
 }
 
-// push queues j; false means the repo's queue is full.
+// push queues j, starting the repo's drain if it has none; false means the
+// repo's queue is full.
 func (s *Service) push(j job) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return true
 	}
-	if len(s.queues[j.repo]) >= maxQueue {
+	q, draining := s.queues[j.repo]
+	if len(q) >= maxQueue {
 		return false
 	}
-	s.queues[j.repo] = append(s.queues[j.repo], j)
-	if !s.busy[j.repo] {
-		s.busy[j.repo] = true
-		s.ready = append(s.ready, j.repo)
-		s.cond.Signal()
+	s.queues[j.repo] = append(q, j)
+	if !draining {
+		s.drains.Go(func() { s.drain(j.repo) })
 	}
 	return true
 }
 
-// next blocks for the next job. A repo is handed to one worker at a time,
-// which keeps each repo's hooks in push order.
-func (s *Service) next() (job, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for len(s.ready) == 0 && !s.closed {
-		s.cond.Wait()
-	}
-	if s.closed {
-		return job{}, false
-	}
-	name := s.ready[0]
-	s.ready = s.ready[1:]
-	q := s.queues[name]
-	j := q[0]
-	if len(q) == 1 {
-		delete(s.queues, name)
-	} else {
-		s.queues[name] = q[1:]
-	}
-	return j, true
-}
-
-// done releases the repo: requeue it if more jobs arrived meanwhile.
-func (s *Service) done(name string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.queues[name]) > 0 && !s.closed {
-		s.ready = append(s.ready, name)
-		s.cond.Signal()
-		return
-	}
-	delete(s.busy, name)
-}
-
-func (s *Service) worker(ctx context.Context) {
+// drain runs one repo's jobs one at a time, in push order, each holding a
+// worker slot while it runs. It ends when the queue is empty or on shutdown;
+// on shutdown the jobs it leaves behind are recorded by Run.
+func (s *Service) drain(name string) {
 	for {
-		j, ok := s.next()
-		if !ok {
+		s.mu.Lock()
+		idle := !s.closed && len(s.queues[name]) == 0
+		if idle {
+			delete(s.queues, name) // under mu: the next push starts a new drain
+		}
+		s.mu.Unlock()
+		if idle {
 			return
 		}
-		s.run(ctx, j)
-		s.done(j.repo)
+		// Wait for a slot with the job still queued, so it counts in
+		// QueueDepth and is recorded as skipped if the server stops.
+		select {
+		case s.slots <- struct{}{}:
+		case <-s.runCtx.Done():
+			return
+		}
+		s.mu.Lock()
+		if s.closed { // Run has taken the queue back
+			s.mu.Unlock()
+			<-s.slots
+			return
+		}
+		// Only this goroutine takes from the queue, and Run empties it only
+		// once closed, so the job seen above is still there.
+		q := s.queues[name]
+		j := q[0]
+		s.queues[name] = q[1:]
+		s.mu.Unlock()
+
+		s.run(s.runCtx, j)
+		<-s.slots
 	}
 }
 
