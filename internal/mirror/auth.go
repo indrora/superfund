@@ -3,6 +3,7 @@ package mirror
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strings"
@@ -35,14 +36,11 @@ func Auth(m config.MirrorConfig) (transport.AuthMethod, error) {
 		return &githttp.BasicAuth{Username: tokenUser, Password: tok}, nil
 
 	case m.AuthTokenFile != "":
-		f, err := os.Open(m.AuthTokenFile)
+		raw, err := readTokenFile(m.AuthTokenFile)
 		if err != nil {
-			return nil, fmt.Errorf("token file: %w", err)
+			return nil, err
 		}
-		defer f.Close()
-		buf := make([]byte, maxTokenFile)
-		n, _ := f.Read(buf)
-		tok := strings.TrimSpace(string(buf[:n]))
+		tok := strings.TrimSpace(string(raw))
 		if tok == "" {
 			return nil, fmt.Errorf("token file %s is empty", m.AuthTokenFile)
 		}
@@ -69,4 +67,25 @@ func Auth(m config.MirrorConfig) (transport.AuthMethod, error) {
 		return keys, nil
 	}
 	return nil, nil
+}
+
+// readTokenFile reads a whole token file of at most maxTokenFile bytes. A
+// single Read may stop short, and a file cut at the limit would send a
+// truncated secret, so the file is read to EOF and an oversized one is an
+// error. The error never quotes the file's contents.
+func readTokenFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("token file: %w", err)
+	}
+	defer f.Close()
+	// One byte past the limit tells "exactly at the limit" from "over it".
+	raw, err := io.ReadAll(io.LimitReader(f, maxTokenFile+1))
+	if err != nil {
+		return nil, fmt.Errorf("token file %s: %w", path, err)
+	}
+	if len(raw) > maxTokenFile {
+		return nil, fmt.Errorf("token file %s is larger than %d bytes", path, maxTokenFile)
+	}
+	return raw, nil
 }

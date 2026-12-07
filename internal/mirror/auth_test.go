@@ -71,6 +71,22 @@ func TestAuthToken(t *testing.T) {
 	}
 }
 
+// TestAuthTokenFileSize checks that a token file at the limit is read whole
+// and one past it is refused rather than silently cut short.
+func TestAuthTokenFileSize(t *testing.T) {
+	big := make([]byte, maxTokenFile)
+	for i := range big {
+		big[i] = 'a' + byte(i%26)
+	}
+	a, err := Auth(config.MirrorConfig{AuthTokenFile: writeFile(t, "full", big)})
+	wantToken(t, a, err, string(big))
+
+	over := append(big, 'z')
+	if a, err := Auth(config.MirrorConfig{AuthTokenFile: writeFile(t, "over", over)}); err == nil {
+		t.Fatalf("oversized token file: got %T, want an error", a)
+	}
+}
+
 func TestAuthSSHRefusesUnknownHosts(t *testing.T) {
 	_, clientKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
