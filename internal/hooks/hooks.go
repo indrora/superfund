@@ -8,10 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +36,8 @@ const (
 	// waitDelay is how long to wait for output pipes after the hook's
 	// process tree is gone (or killed).
 	waitDelay = 5 * time.Second
+	// shuttingDown is the error or skip reason for work stopped by shutdown.
+	shuttingDown = "server shutting down"
 )
 
 // Options are the service's dependencies.
@@ -124,11 +128,23 @@ func (s *Service) Run(ctx context.Context) {
 		wg.Go(func() { s.worker(ctx) })
 	}
 	defer func() {
+		// Stop handing out jobs, take back the ones still queued, and let
+		// the workers finish (a running hook is killed: its ctx is done).
 		s.mu.Lock()
 		s.closed = true
+		// (A running job was already taken off its queue.)
+		var left []job
+		for _, name := range slices.Sorted(maps.Keys(s.queues)) {
+			left = append(left, s.queues[name]...)
+		}
+		s.queues, s.ready = map[string][]job{}, nil
 		s.cond.Broadcast()
 		s.mu.Unlock()
 		wg.Wait()
+		// Queued work is recorded, not silently dropped.
+		for _, j := range left {
+			s.skip(j, "", shuttingDown)
+		}
 	}()
 	for {
 		select {
@@ -281,6 +297,11 @@ func effective(meta repo.Meta, h config.HooksConfig) settings {
 
 // run runs the hook for one job, recording hook.run or hook.skipped.
 func (s *Service) run(ctx context.Context, j job) {
+	// A job taken just as the server began stopping doesn't start.
+	if ctx.Err() != nil {
+		s.skip(j, "", shuttingDown)
+		return
+	}
 	// Settings may have changed since the job was queued.
 	if !s.enabled(j.repo) {
 		return
@@ -325,7 +346,7 @@ func (s *Service) run(ctx context.Context, j job) {
 	s.execute(ctx, j, tree, sc, cred, st, &res)
 	res.Duration = time.Since(start).Round(time.Millisecond).String()
 	if ctx.Err() != nil && res.Error == "" && !res.TimedOut {
-		res.Error = "server shutting down"
+		res.Error = shuttingDown
 	}
 	s.publish(j, events.TypeHookRun, res)
 	s.log.Info("hook ran", "repo", j.repo, "ref", j.cmd.Ref, "exit", res.Exit,
@@ -348,6 +369,9 @@ func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *scr
 	if err != nil {
 		res.Error = err.Error()
 		return
+	}
+	if ctx.Err() != nil {
+		return // stopping: never start a process (run records why)
 	}
 
 	argv := sc.argv(dir)

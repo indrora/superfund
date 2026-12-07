@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -245,6 +246,7 @@ type fixture struct {
 	bus   *events.Bus
 	evs   <-chan events.Event
 	cfg   *config.Config
+	stop  func() // cancels Run's context and waits for it to return
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -275,7 +277,8 @@ func newFixture(t *testing.T) *fixture {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { svc.Run(ctx); close(done) }()
-	t.Cleanup(func() { cancel(); <-done })
+	f.stop = sync.OnceFunc(func() { cancel(); <-done })
+	t.Cleanup(f.stop)
 	return f
 }
 
@@ -465,5 +468,62 @@ func TestHookDisabledAndSkipped(t *testing.T) {
 	var d events.HookSkipData
 	if err := ev.Decode(&d); err != nil || d.Reason == "" {
 		t.Errorf("hook.skipped = %+v %v", d, err)
+	}
+}
+
+// TestHookShutdown: when the server stops, the running hook is killed and
+// recorded, nothing else starts, and queued jobs are recorded as skipped
+// instead of vanishing.
+func TestHookShutdown(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.Server.Hooks.Workers = 1
+	sha := f.commit("demo", "main", hookFiles(pick(sleepCmd, sleepSh)))
+	for range 3 {
+		f.push("demo", "main", sha)
+	}
+	// Wait until the first hook's checkout exists, i.e. it is running.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		m, _ := filepath.Glob(filepath.Join(f.repos.TmpDir(), "hook-*"))
+		if len(m) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("hook never started")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // let the process start
+	start := time.Now()
+	f.stop()
+	if took := time.Since(start); took > 15*time.Second {
+		t.Errorf("shutdown took %v; the hook wasn't killed", took)
+	}
+
+	var ran, skipped int
+	for range 3 {
+		ev := f.wait(5 * time.Second)
+		switch ev.Type {
+		case events.TypeHookRun:
+			ran++
+			var d events.HookRunData
+			_ = ev.Decode(&d)
+			if d.Error != "server shutting down" {
+				t.Errorf("killed hook: %+v", d)
+			}
+		case events.TypeHookSkipped:
+			skipped++
+			var d events.HookSkipData
+			_ = ev.Decode(&d)
+			if d.Reason != "server shutting down" {
+				t.Errorf("queued hook: %+v", d)
+			}
+		}
+	}
+	if ran != 1 || skipped != 2 {
+		t.Errorf("ran %d, skipped %d; want 1 and 2", ran, skipped)
+	}
+	if m, _ := filepath.Glob(filepath.Join(f.repos.TmpDir(), "hook-*")); len(m) != 0 {
+		t.Errorf("checkouts left behind: %v", m)
 	}
 }
