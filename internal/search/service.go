@@ -14,6 +14,7 @@ import (
 
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/kmutex"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
 )
@@ -36,6 +37,7 @@ type Service struct {
 	opts     Options
 	log      *log.Logger
 	searcher zoekt.Streamer
+	locks    kmutex.KMutex // one index run per repo at a time
 
 	mu      sync.Mutex
 	timers  map[string]*time.Timer // pending debounced runs
@@ -252,6 +254,8 @@ func (s *Service) worker(ctx context.Context) {
 // IndexRepo indexes one repo now. Unless force is set it does nothing when
 // the selected refs are exactly what was indexed last time.
 func (s *Service) IndexRepo(ctx context.Context, name string, force bool) error {
+	unlock := s.locks.Lock(name)
+	defer unlock()
 	meta, err := s.opts.Repos.Get(name)
 	if errors.Is(err, repo.ErrNotFound) {
 		return s.Drop(name)

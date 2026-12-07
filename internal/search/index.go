@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/oklog/ulid/v2"
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
 
@@ -156,7 +159,13 @@ type docKey struct {
 }
 
 // build indexes refs of the repo at dir into indexDir as repository name.
+//
+// Each build writes shards under a fresh name (see shardPrefix) and then
+// deletes the previous ones, instead of letting zoekt rename the new shard
+// over the old: on Windows the searcher keeps loaded shards memory-mapped,
+// and a mapped file can be deleted but not replaced.
 func build(ctx context.Context, indexDir, name string, r *git.Repository, refs []selectedRef) (int, error) {
+	gen := strings.ToLower(ulid.Make().String()) // unique even when the clock is coarse
 	desc := zoekt.Repository{Name: name, Source: name}
 	for _, ref := range refs {
 		desc.Branches = append(desc.Branches, zoekt.RepositoryBranch{Name: ref.Name, Version: ref.Commit.Hash.String()})
@@ -166,6 +175,7 @@ func build(ctx context.Context, indexDir, name string, r *git.Repository, refs [
 	}
 	opts := index.Options{
 		IndexDir:              indexDir,
+		ShardPrefixOverride:   shardPrefix(name, gen),
 		RepositoryDescription: desc,
 		DisableCTags:          true, // no universal-ctags dependency (§10.1)
 		SizeMax:               maxFileSize,
@@ -245,7 +255,45 @@ func build(ctx context.Context, indexDir, name string, r *git.Repository, refs [
 	if err := b.Finish(); err != nil {
 		return 0, err
 	}
+	if err := removeShards(indexDir, name, gen); err != nil {
+		return len(order), fmt.Errorf("remove old shards: %w", err)
+	}
 	return len(order), nil
+}
+
+// shardPrefix names one build's shards "<repo>@<generation>". Repo names
+// can't contain "@" (names.Validate), so one repo's shards can't be
+// mistaken for another's. zoekt query-escapes it to "%40" on disk.
+func shardPrefix(name, gen string) string { return name + "@" + gen }
+
+// removeShards deletes a repo's shard files (and .meta sidecars), except
+// those of generation keep ("" removes all). Files named the zoekt default
+// way ("<repo>_v16...") are removed too.
+func removeShards(indexDir, name, keep string) error {
+	entries, err := os.ReadDir(indexDir)
+	if err != nil {
+		return err
+	}
+	ours := url.QueryEscape(name + "@")
+	legacy := url.QueryEscape(name) + "_v"
+	kept := ""
+	if keep != "" {
+		kept = url.QueryEscape(shardPrefix(name, keep)) + "_v"
+	}
+	var errs []error
+	for _, e := range entries {
+		f := e.Name()
+		if e.IsDir() || !(strings.HasPrefix(f, ours) || strings.HasPrefix(f, legacy)) {
+			continue
+		}
+		if kept != "" && strings.HasPrefix(f, kept) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(indexDir, f)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func readBlob(b *object.Blob) ([]byte, error) {
@@ -257,19 +305,8 @@ func readBlob(b *object.Blob) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(rd, maxFileSize+1))
 }
 
-// dropShards deletes a repo's shards (and their .meta sidecar files).
-func dropShards(indexDir, name string) error {
-	opts := index.Options{IndexDir: indexDir, RepositoryDescription: zoekt.Repository{Name: name}}
-	var errs []error
-	for _, s := range opts.FindAllShards() {
-		for _, p := range []string{s, s + ".meta"} {
-			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-				errs = append(errs, err)
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
+// dropShards deletes all of a repo's shards.
+func dropShards(indexDir, name string) error { return removeShards(indexDir, name, "") }
 
 // sameRefs reports whether a previous index covered exactly these refs.
 func sameRefs(st State, refs []selectedRef) bool {
