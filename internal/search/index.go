@@ -37,12 +37,16 @@ const maxFileSize = 2 << 20
 
 // State is what was last indexed for a repo, stored at index/<name>/state.
 type State struct {
-	Refs      map[string]string `json:"refs"` // zoekt branch name → commit
-	Docs      int               `json:"docs"`
-	IndexedAt time.Time         `json:"indexed_at"`
-	Took      string            `json:"took,omitempty"`
-	Error     string            `json:"error,omitempty"`
-	Truncated int               `json:"truncated,omitempty"` // refs left out by the cap
+	Refs map[string]string `json:"refs"` // zoekt branch name → commit
+	// Head is the first ref indexed (the HEAD branch, if it exists).
+	// set-head changes it without moving any ref, and results list it
+	// first, so it is part of "nothing changed".
+	Head      string    `json:"head,omitempty"`
+	Docs      int       `json:"docs"`
+	IndexedAt time.Time `json:"indexed_at"`
+	Took      string    `json:"took,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	Truncated int       `json:"truncated,omitempty"` // refs left out by the cap
 }
 
 // selectedRef is a ref chosen for indexing.
@@ -290,7 +294,7 @@ func dropShards(indexDir, name string) error { return removeShards(indexDir, nam
 
 // sameRefs reports whether a previous index covered exactly these refs.
 func sameRefs(st State, refs []selectedRef) bool {
-	if st.Error != "" || len(st.Refs) != len(refs) {
+	if st.Error != "" || len(st.Refs) != len(refs) || st.Head != headOf(refs) {
 		return false
 	}
 	for _, r := range refs {
@@ -299,6 +303,14 @@ func sameRefs(st State, refs []selectedRef) bool {
 		}
 	}
 	return true
+}
+
+// headOf is State.Head for refs.
+func headOf(refs []selectedRef) string {
+	if len(refs) == 0 {
+		return ""
+	}
+	return refs[0].Name
 }
 
 func loadState(s *store.Store, name string) (State, bool) {

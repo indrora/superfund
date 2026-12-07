@@ -303,7 +303,7 @@ func (s *Service) IndexRepo(ctx context.Context, name string, force bool) error 
 	defer cancel()
 	start := time.Now()
 	docs, err := build(ctx, s.opts.Dir, name, r, refs)
-	st := State{Refs: map[string]string{}, Docs: docs, IndexedAt: time.Now().UTC(),
+	st := State{Refs: map[string]string{}, Head: headOf(refs), Docs: docs, IndexedAt: time.Now().UTC(),
 		Took: time.Since(start).Round(time.Millisecond).String(), Truncated: dropped}
 	for _, ref := range refs {
 		st.Refs[ref.Name] = ref.Commit.Hash.String()

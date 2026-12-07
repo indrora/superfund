@@ -355,3 +355,31 @@ func TestMissedEventsAreMadeUp(t *testing.T) {
 		}
 	}
 }
+
+// TestSetHeadReindexes: changing the default branch moves no ref, but the
+// index lists the HEAD branch first, so it must be rebuilt.
+func TestSetHeadReindexes(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.commit("r", "main", map[string]string{"a.txt": "needle\n"}, t0)
+	f.commit("r", "dev", map[string]string{"b.txt": "other\n"}, t0.Add(time.Hour))
+	if err := f.svc.IndexRepo(ctx, "r", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.search(Request{Query: "needle"}, 1).Files[0].Branches; strings.Join(got, ",") != "main,dev" {
+		t.Fatalf("branches before = %v", got)
+	}
+	if err := f.repos.SetHEAD("r", "dev"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.IndexRepo(ctx, "r", false); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := f.svc.State("r"); st.Head != "dev" {
+		t.Fatalf("state head = %q after set-head", st.Head)
+	}
+	waitFor(t, "dev listed first", func() bool {
+		res, err := f.svc.Search(ctx, Request{Query: "needle"})
+		return err == nil && len(res.Files) == 1 && strings.Join(res.Files[0].Branches, ",") == "dev,main"
+	})
+}
