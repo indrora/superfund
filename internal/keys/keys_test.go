@@ -1,8 +1,6 @@
 package keys
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"errors"
 	"io"
 	"os"
@@ -13,24 +11,14 @@ import (
 
 	"charm.land/log/v2"
 	"github.com/indrora/superfund/internal/fsutil"
+	"github.com/indrora/superfund/internal/keys/keytest"
 	"golang.org/x/crypto/ssh"
 )
 
 func genKey(t *testing.T, comment string) (ssh.PublicKey, string) {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sp, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp)))
-	if comment != "" {
-		line += " " + comment
-	}
-	return sp, line
+	k := keytest.New(t, comment)
+	return k.Public, k.Line
 }
 
 func quiet() *log.Logger { return log.New(io.Discard) }

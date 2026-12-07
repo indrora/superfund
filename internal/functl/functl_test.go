@@ -2,8 +2,6 @@ package functl
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"errors"
 	"io"
 	"path/filepath"
@@ -16,10 +14,10 @@ import (
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/githost"
 	"github.com/indrora/superfund/internal/keys"
+	"github.com/indrora/superfund/internal/keys/keytest"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
 	"github.com/indrora/superfund/internal/testenv"
-	"golang.org/x/crypto/ssh"
 )
 
 type fixture struct {
@@ -29,16 +27,6 @@ type fixture struct {
 	admin     githost.Identity
 	reloads   int
 	reloadErr error
-}
-
-func keyLine(t *testing.T, comment string) string {
-	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sp, _ := ssh.NewPublicKey(pub)
-	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp))) + " " + comment
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -56,7 +44,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 
-	adminLine := keyLine(t, "root")
+	adminLine := keytest.New(t, "root").Line
 	adminKey, _ := keys.ParseLine(adminLine)
 	admins := keys.NewSet([]keys.Key{adminKey})
 
@@ -131,7 +119,7 @@ func TestHelpAndUsage(t *testing.T) {
 
 func TestKeys(t *testing.T) {
 	fx := newFixture(t)
-	line := keyLine(t, "bob@laptop")
+	line := keytest.New(t, "bob@laptop").Line
 	out := fx.ok(append([]string{"key", "add"}, strings.Fields(line)...)...) // unquoted, as ssh splits it
 	if !strings.Contains(out, "bob@laptop") {
 		t.Fatalf("add said %q", out)

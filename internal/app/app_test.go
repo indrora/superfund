@@ -2,33 +2,20 @@ package app
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"charm.land/log/v2"
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
-	"golang.org/x/crypto/ssh"
+	"github.com/indrora/superfund/internal/keys/keytest"
 )
-
-func keyLine(t *testing.T) string {
-	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sp, _ := ssh.NewPublicKey(pub)
-	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sp))) + " admin"
-}
 
 func writeConfig(t *testing.T, dir, extra string) string {
 	t.Helper()
@@ -56,7 +43,7 @@ func TestNewReloadClose(t *testing.T) {
 	}
 
 	// Add an admin and a mirror, then reload.
-	admin := keyLine(t)
+	admin := keytest.New(t, "admin").Line
 	extra := "\n[[repos.mirror]]\nname = \"up\"\nupstream = \"https://example.com/x.git\"\n"
 	if err := os.WriteFile(p, []byte("[server]\nadmin_keys = [\""+admin+"\"]\n[repos]\nkeyfile = \"keys\"\nroot = \"data\"\n"+extra), 0o644); err != nil {
 		t.Fatal(err)

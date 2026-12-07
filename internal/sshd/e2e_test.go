@@ -5,8 +5,6 @@ package sshd
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -25,6 +23,7 @@ import (
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/githost"
 	"github.com/indrora/superfund/internal/keys"
+	"github.com/indrora/superfund/internal/keys/keytest"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
 	"github.com/indrora/superfund/internal/testenv"
@@ -53,11 +52,8 @@ type env struct {
 
 func newTestKey(t *testing.T, dir, name string) testKey {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	block, err := gossh.MarshalPrivateKey(priv, name)
+	gen := keytest.New(t, name)
+	block, err := gossh.MarshalPrivateKey(gen.Private, name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,14 +61,12 @@ func newTestKey(t *testing.T, dir, name string) testKey {
 	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sp, _ := gossh.NewPublicKey(pub)
-	signer, _ := gossh.NewSignerFromKey(priv)
-	line := strings.TrimSpace(string(gossh.MarshalAuthorizedKey(sp))) + " " + name
-	k, err := keys.ParseLine(line)
+	signer, _ := gossh.NewSignerFromKey(gen.Private)
+	k, err := keys.ParseLine(gen.Line)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return testKey{path: path, line: line, signer: signer, key: k}
+	return testKey{path: path, line: gen.Line, signer: signer, key: k}
 }
 
 func setup(t *testing.T) *env {
