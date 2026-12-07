@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -289,6 +291,19 @@ func TestGraphIndexCache(t *testing.T) {
 		t.Fatalf("after corruption: %d builds", b)
 	}
 	e.sameAsFresh(t, graphViewAll)
+
+	// A push nobody announced: the stored rows are for the old tips, so the
+	// next page must not be served from them as they are, but from the
+	// extended index (which needn't match a fresh layout row for row).
+	e.setRef(t, "refs/heads/main", e.commit(t, "unannounced", e.ref(t, "refs/heads/main")))
+	r, tips := e.open(t), e.tips(t, graphViewAll)
+	got, _, err := e.s.graphPage(ctx, r, "g", graphViewAll, tips, 0, commitsPerPage)
+	if err != nil || got[0].Commit.Message != "unannounced" {
+		t.Fatalf("top row after a push: %v", err)
+	}
+	if b, x := e.counts(); b != 3 || x != 1 {
+		t.Fatalf("after a push: builds=%d extends=%d", b, x)
+	}
 }
 
 func TestGraphIndexTTL(t *testing.T) {
@@ -449,6 +464,19 @@ func TestGraphIndexSharedBuild(t *testing.T) {
 	}
 	if n, _ := e.counts(); n != 1 {
 		t.Errorf("%d builds", n)
+	}
+}
+
+// A graph page for a client that has gone away isn't a server error.
+func TestGraphClientGone(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/repo/demo/commits", nil)
+	rec := httptest.NewRecorder()
+	f.srv.Config.Handler.ServeHTTP(rec, req)
+	if rec.Code == http.StatusInternalServerError {
+		t.Errorf("cancelled request answered 500: %.200q", rec.Body.String())
 	}
 }
 

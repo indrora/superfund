@@ -55,6 +55,14 @@ test("documented example", () => {
     { frag: "gf-cout", x: 1, d: 1, color: 5 },
     { frag: "gf-merge", x: 1, d: 1, color: 2 },
   ]);
+  // A line into the node from another lane (an extended index joining an
+  // old row) curves from its own lane to the node's.
+  assert.deepEqual(graphUses(parseGraph("2.1 i0.3 o2.1")), [
+    { frag: "gf-cin", x: 0, d: 2, color: 3 },
+    { frag: "gf-out", x: 2, d: 1, color: 1 },
+    { frag: "gf-node", x: 2, d: 1, color: 1 },
+  ]);
+  assert.match(draw("2.1 i0.3 o2.1"), /^<sf-graph \[--w: 3\]>/);
 });
 
 test("bad input draws nothing", () => {

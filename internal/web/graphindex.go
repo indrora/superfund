@@ -156,6 +156,9 @@ func (s *Server) graphPage(ctx context.Context, r *git.Repository, repoName, vie
 			case <-ctx.Done():
 			}
 			t.Stop()
+			if err := ctx.Err(); err != nil {
+				return nil, false, err // the build carries on for the next request
+			}
 			rows, more, err = s.readGraph(r, repoName, view, tips, skip, n)
 		}
 		if err == nil {
