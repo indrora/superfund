@@ -49,8 +49,8 @@ type fixture struct {
 
 // newFixture starts a web server with two repos: "demo" (public, with a
 // README, Go file, nested dir, HTML file and two commits) and "secret"
-// (unlisted, empty).
-func newFixture(t *testing.T) *fixture {
+// (unlisted, empty). tweaks adjust the config before the server starts.
+func newFixture(t *testing.T, tweaks ...func(*config.Config)) *fixture {
 	t.Helper()
 	logger := log.New(tlog{t})
 	root := t.TempDir()
@@ -68,6 +68,9 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(bus.Close)
 	cfg := config.Default()
 	cfg.Server.Name = "Test Superfund"
+	for _, tweak := range tweaks {
+		tweak(cfg)
+	}
 
 	if _, err := repos.Create("demo", repo.CreateOptions{Description: "a demo repo"}); err != nil {
 		t.Fatal(err)
@@ -326,7 +329,7 @@ func TestPages(t *testing.T) {
 		_, body = f.get(t, "/repo/demo/log")
 		expect(t, body, "push", "alice", "192.0.2.7")
 		_, body = f.get(t, "/log")
-		expect(t, body, "demo", "alice")
+		expect(t, body, "demo", "alice", "192.0.2.7")
 	})
 
 	t.Run("not found", func(t *testing.T) {
@@ -652,5 +655,16 @@ func TestTagLinksAreUnambiguous(t *testing.T) {
 		if !strings.Contains(body, "On the tag") || strings.Contains(body, "On the branch") {
 			t.Errorf("%s: %s shows the branch, not the tag", where, link)
 		}
+	}
+}
+
+// TestLogHidesRemoteAddr: with web_show_remote_addr off, the logs still
+// show who pushed but not from where.
+func TestLogHidesRemoteAddr(t *testing.T) {
+	f := newFixture(t, func(c *config.Config) { c.Log.WebShowRemoteAddr = false })
+	for _, p := range []string{"/repo/demo/log", "/log"} {
+		_, body := f.get(t, p)
+		expect(t, body, "alice")
+		reject(t, body, "192.0.2.7")
 	}
 }
