@@ -20,6 +20,7 @@ import (
 	"github.com/indrora/superfund/internal/names"
 	"github.com/indrora/superfund/internal/render"
 	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/sigs"
 )
 
 // maxRefPicker is how many branches and tags the ref picker lists each.
@@ -468,8 +469,9 @@ func (s *Server) raw(c *gin.Context, name, rawPath string) {
 type commitsPage struct {
 	repoPage
 	Commits []*object.Commit // plain list (history of a path)
-	Graph   []graphRow       // graph view (whole history)
-	All     bool             // graph of every branch and tag
+	Sigs    map[plumbing.Hash]*sigs.Info
+	Graph   []graphRow // graph view (whole history)
+	All     bool       // graph of every branch and tag
 	Page    int
 	More    bool
 	RowH    int
@@ -533,6 +535,10 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 			return
 		}
 		data.Commits, data.More = cs, more
+		data.Sigs = map[plumbing.Hash]*sigs.Info{}
+		for _, c := range cs {
+			data.Sigs[c.Hash] = sigs.Commit(c, s.opts.TrustedKey)
+		}
 		s.render(c, http.StatusOK, "commits", data)
 		return
 	}
@@ -555,6 +561,9 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 		s.serverError(c, err)
 		return
 	}
+	for i := range data.Graph {
+		data.Graph[i].Sig = sigs.Commit(data.Graph[i].Commit, s.opts.TrustedKey)
+	}
 	s.render(c, http.StatusOK, "commits", data)
 }
 
@@ -564,6 +573,7 @@ type commitView struct {
 	Subject string
 	Body    string
 	Parents []string
+	Sig     *sigs.Info
 	Files   []render.FileDiff
 	Stats   render.DiffStats
 }
@@ -586,7 +596,8 @@ func (s *Server) commit(c *gin.Context, name, sha string) {
 	}
 	// Browse links from a commit page stay on that commit.
 	page.Rev = rv
-	data := commitView{repoPage: *page, Commit: commit, Subject: subject(commit.Message), Body: body(commit.Message)}
+	data := commitView{repoPage: *page, Commit: commit, Subject: subject(commit.Message), Body: body(commit.Message),
+		Sig: sigs.Commit(commit, s.opts.TrustedKey)}
 	data.Title = data.Subject + " · " + name + " · " + page.Site
 	for _, p := range commit.ParentHashes {
 		data.Parents = append(data.Parents, p.String())

@@ -2,7 +2,7 @@
 {{template "repohead" .}}
 <div class="box commit">
   <header>
-    <h2>{{.Subject}}</h2>
+    <h2>{{.Subject}} {{template "sigdetail" .Sig}}</h2>
     {{with .Body}}<pre class="body">{{.}}</pre>{{end}}
   </header>
   <dl class="meta">

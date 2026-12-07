@@ -22,6 +22,8 @@ import (
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/functl"
 	"github.com/indrora/superfund/internal/githost"
+	"golang.org/x/crypto/ssh"
+
 	"github.com/indrora/superfund/internal/hooks"
 	"github.com/indrora/superfund/internal/keys"
 	"github.com/indrora/superfund/internal/mirror"
@@ -189,6 +191,17 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 			}
 			st, _ := a.Mirrors.State(name)
 			return web.MirrorInfo{Upstream: m.Upstream, LastSync: st.LastSuccess, LastError: st.LastError}, true
+		},
+		// A commit signature is "verified" when it's made by a key that
+		// may push here: the keys file or an admin key.
+		TrustedKey: func(pub ssh.PublicKey) (string, bool) {
+			if k, ok := a.Keys.Set().Lookup(pub); ok {
+				return k.Name(), true
+			}
+			if k, ok := a.Admins().Lookup(pub); ok {
+				return k.Name(), true
+			}
+			return "", false
 		},
 		Config: a.Config,
 		Log:    logger.WithPrefix("web"),

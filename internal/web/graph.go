@@ -14,6 +14,8 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
+
+	"github.com/indrora/superfund/internal/sigs"
 )
 
 const (
@@ -46,6 +48,7 @@ type graphRow struct {
 	Merge  bool
 	Lines  []graphLine
 	Refs   []graphRef
+	Sig    *sigs.Info
 }
 
 // lane is a column waiting for a commit. A zero want means the lane is free.

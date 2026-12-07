@@ -71,3 +71,21 @@
 </div>
 {{end}}
 {{end}}
+
+{{/* A commit's signature, compact, for lists. The title is the tooltip. */}}
+{{define "sigbadge"}}{{with .}}<span class="sig {{.Status}}" title="{{.KindName}} signature: {{.Detail}}{{with .Fingerprint}} ({{.}}){{end}}{{with .KeyID}} (key {{.}}){{end}}">{{.Label}}</span>{{end}}{{end}}
+
+{{/* A commit's signature with its details in a popover, for the commit page. */}}
+{{define "sigdetail"}}{{with .}}<details class="sig {{.Status}}">
+  <summary>{{.Label}}</summary>
+  <div class="sigpop">
+    <p><strong>{{if eq .Status "verified"}}This commit was signed with a verified signature.{{else if eq .Status "bad"}}This commit's signature is not valid.{{else}}This commit is signed, but the signer couldn't be verified.{{end}}</strong></p>
+    <dl>
+      <dt>Type</dt><dd>{{.KindName}}</dd>
+      {{with .Signer}}<dt>Signer</dt><dd>{{.}}</dd>{{end}}
+      {{with .Fingerprint}}<dt>Key</dt><dd><code>{{.}}</code></dd>{{end}}
+      {{with .KeyID}}<dt>Key ID</dt><dd><code>{{.}}</code></dd>{{end}}
+    </dl>
+    <p class="muted">{{.Detail}}.</p>
+  </div>
+</details>{{end}}{{end}}

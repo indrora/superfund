@@ -26,6 +26,7 @@ import (
 	"github.com/indrora/superfund/internal/githost"
 	"github.com/indrora/superfund/internal/render"
 	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/sigs"
 	"github.com/indrora/superfund/internal/store"
 )
 
@@ -56,6 +57,9 @@ type Options struct {
 	Search Searcher
 	// MirrorInfo describes a configured mirror for its pages; optional.
 	MirrorInfo func(name string) (MirrorInfo, bool)
+	// TrustedKey names the SSH keys whose commit signatures count as
+	// verified (the keys file and admin keys). Nil trusts no key.
+	TrustedKey sigs.Trust
 	Config     func() *config.Config
 	Log        *log.Logger
 }

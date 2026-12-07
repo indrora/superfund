@@ -309,6 +309,32 @@ table.list td.msg a.reflabel.head { color: var(--green-9); }
 table.list td.msg a.reflabel.tag { color: var(--yellow-9); }
 .reflabel:hover { text-decoration: none; filter: brightness(0.96); }
 
+/* Commit signatures (internal/sigs). A plain badge in lists; a <details>
+   popover on the commit page, so no JavaScript is needed. */
+.sig, details.sig > summary {
+  display: inline-block; font-size: 11px; line-height: 18px; padding: 0 7px;
+  border: 1px solid var(--line); border-radius: 2em; color: var(--muted);
+  font-weight: 500; vertical-align: middle; white-space: nowrap;
+}
+.sig.verified, details.sig.verified > summary { color: var(--green-9); border-color: var(--green-4); background: var(--green-0); }
+.sig.bad, details.sig.bad > summary { color: var(--red-9); border-color: var(--red-4); background: var(--red-0); }
+td.sigcell { width: 1px; padding-left: 0; padding-right: 0; }
+details.sig { display: inline-block; position: relative; padding: 0; border: 0; background: none; font-weight: 400; }
+details.sig > summary { cursor: pointer; list-style: none; }
+details.sig > summary::-webkit-details-marker { display: none; }
+details.sig > summary::after { content: " ▾"; font-size: 9px; }
+.sigpop {
+  position: absolute; z-index: 10; top: calc(100% + 6px); left: 0; width: 360px;
+  padding: var(--size-3); background: var(--bg); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: var(--shadow-3);
+  font-size: 13px; font-weight: 400; color: var(--fg); white-space: normal; line-height: 1.45;
+}
+.sigpop p { margin: 0 0 var(--size-2); }
+.sigpop p:last-child { margin: 0; }
+.sigpop dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0 0 var(--size-2); }
+.sigpop dt { color: var(--muted); }
+.sigpop dd { margin: 0; overflow-wrap: anywhere; }
+
 @media (max-width: 700px) {
   table.list td.when, table.list td.who, table.tree td.msg { display: none; }
   details.clone .menu { min-width: 280px; }

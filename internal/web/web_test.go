@@ -104,14 +104,15 @@ func newFixture(t *testing.T) *fixture {
 		}
 	}
 	s, err := New(Options{
-		Search:   searchSvc,
-		Archives: archives,
-		Repos:    repos,
-		Git:      &githost.Service{Repos: repos, Bus: bus, Log: logger},
-		Events:   evlog,
-		Store:    st,
-		Config:   func() *config.Config { return cfg },
-		Log:      logger,
+		Search:     searchSvc,
+		Archives:   archives,
+		Repos:      repos,
+		Git:        &githost.Service{Repos: repos, Bus: bus, Log: logger},
+		Events:     evlog,
+		Store:      st,
+		Config:     func() *config.Config { return cfg },
+		TrustedKey: testTrust,
+		Log:        logger,
 	})
 	if err != nil {
 		t.Fatal(err)
