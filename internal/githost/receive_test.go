@@ -30,7 +30,9 @@ type pusher struct {
 	t     *testing.T
 	svc   *Service
 	repos *repo.Manager
+	log   *events.Log
 	src   *memory.Storage // the client's objects
+	id    Identity        // who pushes; an admin unless a test says otherwise
 	n     int
 }
 
@@ -46,9 +48,11 @@ func newPusher(t *testing.T) *pusher {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bus := events.NewBus(events.NewLog(st, 0, func(string) bool { return true }), logger)
+	evlog := events.NewLog(st, 0, func(string) bool { return true })
+	bus := events.NewBus(evlog, logger)
 	t.Cleanup(bus.Close)
-	return &pusher{t: t, svc: &Service{Repos: repos, Bus: bus, Log: logger}, repos: repos, src: memory.NewStorage()}
+	return &pusher{t: t, svc: &Service{Repos: repos, Bus: bus, Log: logger}, repos: repos, log: evlog,
+		src: memory.NewStorage(), id: Identity{Admin: true}}
 }
 
 func (p *pusher) store(o interface {
@@ -104,6 +108,16 @@ type command struct {
 // push sends cmds and a pack of exactly objs, and returns the report.
 func (p *pusher) push(cmds []command, objs []plumbing.Hash) string {
 	p.t.Helper()
+	out, err := p.tryPush(cmds, objs)
+	if err != nil {
+		p.t.Fatalf("ReceivePack: %v (output %q)", err, out)
+	}
+	return out
+}
+
+// tryPush is push for a push that may be refused outright.
+func (p *pusher) tryPush(cmds []command, objs []plumbing.Hash) (string, error) {
+	p.t.Helper()
 	var in bytes.Buffer
 	enc := pktline.NewEncoder(&in)
 	for i, c := range cmds {
@@ -127,11 +141,8 @@ func (p *pusher) push(cmds []command, objs []plumbing.Hash) string {
 		}
 	}
 	var out, stderr bytes.Buffer
-	id := Identity{Admin: true}
-	if err := p.svc.ReceivePack(context.Background(), "proj", id, &in, &out, &stderr); err != nil {
-		p.t.Fatalf("ReceivePack: %v (stderr %q)", err, stderr.String())
-	}
-	return out.String() + stderr.String()
+	err := p.svc.ReceivePack(context.Background(), "proj", p.id, &in, &out, &stderr)
+	return out.String() + stderr.String(), err
 }
 
 // stored reports whether the server's repository holds h.
@@ -289,5 +300,124 @@ func TestDeleteDefaultBranch(t *testing.T) {
 	}
 	if !p.stored(c[0]) {
 		t.Error("restored repo lost its objects")
+	}
+}
+
+// tag makes an annotated tag of target.
+func (p *pusher) tag(name string, target plumbing.Hash, typ plumbing.ObjectType) plumbing.Hash {
+	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(5000, 0)}
+	return p.store(&object.Tag{Name: name, Tagger: sig, Message: name + "\n", TargetType: typ, Target: target})
+}
+
+// pushKinds returns the kind of each ref update in the newest push event.
+func (p *pusher) pushKinds() map[string]string {
+	p.t.Helper()
+	evs, _, err := p.log.List(events.Query{Repo: "proj", Type: events.TypePush, Limit: 1})
+	if err != nil || len(evs) == 0 {
+		p.t.Fatalf("no push event: %v", err)
+	}
+	var d events.PushData
+	if err := evs[0].Decode(&d); err != nil {
+		p.t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, c := range d.Commands {
+		out[c.Ref] = c.Kind
+	}
+	return out
+}
+
+// TestPushRefRules covers the per-ref and per-object rules a push meets
+// after authorization.
+func TestPushRefRules(t *testing.T) {
+	p := newPusher(t)
+	zero := plumbing.ZeroHash
+
+	// A first push that lands nothing (a branch at a blob) doesn't leave an
+	// empty repository behind.
+	b := p.blob("not a commit\n")
+	out := p.push([]command{{zero, b, "refs/heads/blob"}}, []plumbing.Hash{b})
+	if !strings.Contains(out, "ng refs/heads/blob branches must point at commits") {
+		t.Fatalf("branch at blob: %q", out)
+	}
+	if _, err := p.repos.Get("proj"); !errors.Is(err, repo.ErrNotFound) {
+		t.Fatalf("failed first push left a repository: %v", err)
+	}
+
+	// With no main, HEAD goes to master rather than another new branch.
+	c1 := p.commit("", "a.txt")
+	out = p.push([]command{{zero, c1[0], "refs/heads/aaa"}, {zero, c1[0], "refs/heads/master"}}, c1)
+	if strings.Count(out, "ok refs/") != 2 {
+		t.Fatalf("first push: %q", out)
+	}
+	r, _ := p.repos.Open("proj")
+	if head, _ := r.Storer.Reference(plumbing.HEAD); head == nil || head.Target() != "refs/heads/master" {
+		t.Errorf("HEAD = %v, want refs/heads/master", head)
+	}
+
+	// Tags may point at any object, and an annotated tag's target must exist.
+	ghost := plumbing.NewHash("2222222222222222222222222222222222222222")
+	bad := p.tag("bad", ghost, plumbing.CommitObject)
+	out = p.push([]command{{zero, bad, "refs/tags/bad"}}, []plumbing.Hash{bad})
+	if !strings.Contains(out, "ng refs/tags/bad missing necessary objects") || p.stored(bad) {
+		t.Errorf("tag of missing object: %q", out)
+	}
+	v1 := p.tag("v1", c1[0], plumbing.CommitObject)
+	if out := p.push([]command{{zero, v1, "refs/tags/v1"}}, []plumbing.Hash{v1}); !strings.Contains(out, "ok refs/tags/v1") {
+		t.Fatalf("tag: %q", out)
+	}
+
+	// Updates are logged by kind; a tag that moves counts as a force push.
+	c2 := p.commit("", "a.txt", c1[0])
+	v1b := p.tag("v1", c2[0], plumbing.CommitObject)
+	out = p.push([]command{{c1[0], c2[0], "refs/heads/master"}, {v1, v1b, "refs/tags/v1"}}, append(c2, v1b))
+	if strings.Count(out, "ok refs/") != 2 {
+		t.Fatalf("update: %q", out)
+	}
+	kinds := p.pushKinds()
+	if kinds["refs/heads/master"] != events.KindFastForward || kinds["refs/tags/v1"] != events.KindForce {
+		t.Errorf("kinds = %v", kinds)
+	}
+}
+
+// TestPushAuthorization: repository-level rules for pushers who aren't
+// admins, checked here so they don't depend on the ssh end-to-end test.
+func TestPushAuthorization(t *testing.T) {
+	p := newPusher(t)
+	zero := plumbing.ZeroHash
+	c := p.commit("", "a.txt")
+	p.push([]command{{zero, c[0], "refs/heads/main"}}, c)
+	next := p.commit("", "a.txt", c[0])
+	update := []command{{c[0], next[0], "refs/heads/main"}}
+
+	set := func(fn func(*repo.Meta)) {
+		t.Helper()
+		if _, err := p.repos.Update("proj", func(m *repo.Meta) error { fn(m); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := func(who Identity, want string) {
+		t.Helper()
+		p.id = who
+		out, err := p.tryPush(update, next)
+		if !errors.Is(err, ErrDenied) || !strings.Contains(out, want) {
+			t.Errorf("%+v: err=%v out=%q, want %q", who, err, out, want)
+		}
+		if p.ref("refs/heads/main") != c[0] {
+			t.Fatal("refused push moved main")
+		}
+	}
+	user, admin := Identity{}, Identity{Admin: true}
+
+	set(func(m *repo.Meta) { m.Locked = true })
+	refused(user, "is locked")
+	set(func(m *repo.Meta) { m.Locked = false; m.Mirror = true })
+	refused(user, "is a mirror")
+	refused(admin, "is a mirror") // mirrors are read-only for everyone
+	set(func(m *repo.Meta) { m.Mirror = false })
+
+	p.id = user
+	if out := p.push(update, next); !strings.Contains(out, "ok refs/heads/main") {
+		t.Errorf("unlocked: %q", out)
 	}
 }
