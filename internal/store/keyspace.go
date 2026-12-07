@@ -58,3 +58,11 @@ func KeyMirrorState(name string) []byte { return join("mirror", name, "state") }
 
 // KeyIndexState is index/<name>/state.
 func KeyIndexState(name string) []byte { return join("index", name, "state") }
+
+// KeyLastChange is cache/c/<name>/lastchange/<commit>/<dir>: the last commit
+// to touch each entry of a directory, as seen from <commit>. Commit IDs are
+// immutable, so these entries never go stale; they only go away with the
+// repo's cache.
+func KeyLastChange(name, commit, dir string) []byte {
+	return join("cache", "c", name, "lastchange", commit, dir)
+}
