@@ -23,7 +23,7 @@ import (
 	"github.com/indrora/superfund/internal/gitutil/gittest"
 	"github.com/indrora/superfund/internal/names"
 	"github.com/indrora/superfund/internal/repo"
-	"github.com/indrora/superfund/internal/store"
+	"github.com/indrora/superfund/internal/testenv"
 )
 
 // file is one tree entry; trees are built by hand (gittest.Files) so modes
@@ -197,15 +197,7 @@ type fixture struct {
 func newFixture(t *testing.T, setup ...func(*config.Config)) *fixture {
 	t.Helper()
 	logger := log.New(io.Discard)
-	st, err := store.Open("", logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	repos, err := repo.NewManager(t.TempDir(), st, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
+	repos, _ := testenv.Repos(t, t.TempDir(), logger)
 	bus := events.NewBus(nil, logger)
 	t.Cleanup(bus.Close)
 	cfg := config.Default()

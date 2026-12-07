@@ -24,6 +24,7 @@ import (
 	"github.com/indrora/superfund/internal/gitutil/gittest"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
+	"github.com/indrora/superfund/internal/testenv"
 	"github.com/indrora/superfund/internal/web"
 )
 
@@ -42,26 +43,11 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	logger := log.New(io.Discard)
-	newManager := func() (*repo.Manager, *store.Store) {
-		st, err := store.Open("", logger)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = st.Close() })
-		m, err := repo.NewManager(t.TempDir(), st, logger)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return m, st
-	}
-
-	upRepos, upStore := newManager()
+	upRepos, upStore := testenv.Repos(t, t.TempDir(), logger)
 	if _, err := upRepos.Create("up", repo.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	evlog := events.NewLog(upStore, 0, func(string) bool { return true })
-	bus := events.NewBus(evlog, logger)
-	t.Cleanup(bus.Close)
+	evlog, bus := testenv.Events(t, upStore, logger)
 	cfg := config.Default()
 	srv, err := web.New(web.Options{
 		Repos: upRepos, Git: &githost.Service{Repos: upRepos, Bus: bus, Log: logger},
@@ -77,7 +63,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 
-	localRepos, localStore := newManager()
+	localRepos, localStore := testenv.Repos(t, t.TempDir(), logger)
 	if _, err := localRepos.Create("mirror", repo.CreateOptions{Mirror: true}); err != nil {
 		t.Fatal(err)
 	}

@@ -23,7 +23,7 @@ import (
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/gitutil/gittest"
 	"github.com/indrora/superfund/internal/repo"
-	"github.com/indrora/superfund/internal/store"
+	"github.com/indrora/superfund/internal/testenv"
 )
 
 // pusher builds objects on the "client" side and pushes chosen ones,
@@ -41,18 +41,8 @@ type pusher struct {
 func newPusher(t *testing.T) *pusher {
 	t.Helper()
 	logger := log.New(io.Discard)
-	st, err := store.Open("", logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	repos, err := repo.NewManager(filepath.Join(t.TempDir(), "data"), st, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	evlog := events.NewLog(st, 0, func(string) bool { return true })
-	bus := events.NewBus(evlog, logger)
-	t.Cleanup(bus.Close)
+	repos, st := testenv.Repos(t, filepath.Join(t.TempDir(), "data"), logger)
+	evlog, bus := testenv.Events(t, st, logger)
 	return &pusher{t: t, svc: &Service{Repos: repos, Bus: bus, Log: logger}, repos: repos, log: evlog,
 		src: memory.NewStorage(), id: Identity{Admin: true}}
 }

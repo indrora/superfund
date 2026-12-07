@@ -27,6 +27,7 @@ import (
 	"github.com/indrora/superfund/internal/keys"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
+	"github.com/indrora/superfund/internal/testenv"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -92,15 +93,8 @@ func setup(t *testing.T) *env {
 	if testing.Verbose() {
 		logger = log.NewWithOptions(os.Stderr, log.Options{Level: log.DebugLevel})
 	}
-	st, err := store.Open("", logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	e.repos, err = repo.NewManager(filepath.Join(dir, "data"), st, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var st *store.Store
+	e.repos, st = testenv.Repos(t, filepath.Join(dir, "data"), logger)
 	e.events = events.NewLog(st, 0, func(string) bool { return true })
 	bus := events.NewBus(e.events, logger)
 

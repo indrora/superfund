@@ -18,6 +18,7 @@ import (
 	"github.com/indrora/superfund/internal/keys"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
+	"github.com/indrora/superfund/internal/testenv"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -44,15 +45,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	dir := t.TempDir()
 	logger := log.New(io.Discard)
-	st, err := store.Open("", logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	repos, err := repo.NewManager(filepath.Join(dir, "data"), st, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
+	repos, st := testenv.Repos(t, filepath.Join(dir, "data"), logger)
 	kf, err := keys.OpenFile(filepath.Join(dir, "keys"), logger)
 	if err != nil {
 		t.Fatal(err)
