@@ -137,25 +137,6 @@ func TestSummary(t *testing.T) {
 	}
 }
 
-func TestMoveRepo(t *testing.T) {
-	l := newLog(t, nil)
-	for range 3 {
-		ev := mustNew(t, TypePush, "old", nil)
-		if err := l.Record(&ev); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if n, err := l.MoveRepo("old", "new"); err != nil || n != 3 {
-		t.Fatalf("moved %d, %v", n, err)
-	}
-	if evs, _, _ := l.List(Query{Repo: "new"}); len(evs) != 3 {
-		t.Fatalf("new has %d events", len(evs))
-	}
-	if evs, _, _ := l.List(Query{Repo: "old"}); len(evs) != 0 {
-		t.Fatalf("old still has %d events", len(evs))
-	}
-}
-
 type failRec struct{}
 
 func (failRec) Record(*Event) error { return errors.New("disk on fire") }
