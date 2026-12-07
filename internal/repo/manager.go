@@ -311,21 +311,10 @@ func (m *Manager) Rename(oldName, newName string) (Meta, error) {
 	if _, err := os.Stat(m.Path(newName)); err == nil {
 		return Meta{}, fmt.Errorf("%w: %s (directory exists without metadata)", ErrExists, newName)
 	}
-	if err := os.Rename(m.Path(oldName), m.Path(newName)); err != nil {
-		return Meta{}, fmt.Errorf("repo: rename %s → %s: %w", oldName, newName, err)
-	}
 	meta.Name = newName
-	err = m.st.Update(func(t *store.Txn) error {
-		if err := t.Put(store.KeyRepoMeta(newName), meta, 0); err != nil {
-			return err
-		}
-		return t.Delete(store.KeyRepoMeta(oldName))
-	})
+	err = m.move("rename "+oldName+" → "+newName, m.Path(oldName), m.Path(newName),
+		store.KeyRepoMeta(newName), meta, store.KeyRepoMeta(oldName))
 	if err != nil {
-		// Put the directory back so disk and DB agree.
-		if rerr := os.Rename(m.Path(newName), m.Path(oldName)); rerr != nil {
-			m.log.Error("rename rollback failed; run a restart to reconcile", "old", oldName, "new", newName, "err", rerr)
-		}
 		return Meta{}, err
 	}
 	m.dropCache(oldName)
@@ -352,19 +341,9 @@ func (m *Manager) DeleteLocked(name, by string) (TrashEntry, error) {
 	id := m.trashID(name, now)
 	entry := TrashEntry{ID: id, Name: name, DeletedAt: now, By: by, Meta: meta}
 
-	if err := os.Rename(m.Path(name), m.trashPath(id)); err != nil {
-		return TrashEntry{}, fmt.Errorf("repo: move %s to trash: %w", name, err)
-	}
-	err = m.st.Update(func(t *store.Txn) error {
-		if err := t.Put(store.KeyTrash(id), entry, 0); err != nil {
-			return err
-		}
-		return t.Delete(store.KeyRepoMeta(name))
-	})
+	err = m.move("move "+name+" to trash", m.Path(name), m.trashPath(id),
+		store.KeyTrash(id), entry, store.KeyRepoMeta(name))
 	if err != nil {
-		if rerr := os.Rename(m.trashPath(id), m.Path(name)); rerr != nil {
-			m.log.Error("delete rollback failed", "repo", name, "trash", id, "err", rerr)
-		}
 		return TrashEntry{}, err
 	}
 	m.dropCache(name)
@@ -372,6 +351,30 @@ func (m *Manager) DeleteLocked(name, by string) (TrashEntry, error) {
 	// hit cache entries written for the old one.
 	_, _ = m.BumpRefGen(name)
 	return entry, nil
+}
+
+// move renames a repo directory from src to dst, then records that in one
+// transaction: val is stored at newKey and oldKey is deleted. If the
+// transaction fails, the directory is moved back so disk and DB agree; if
+// even that fails, the next start's reconciliation sorts it out. op names the
+// move in errors and logs. The caller holds the locks for both names.
+func (m *Manager) move(op, src, dst string, newKey []byte, val any, oldKey []byte) error {
+	if err := os.Rename(src, dst); err != nil {
+		return fmt.Errorf("repo: %s: %w", op, err)
+	}
+	err := m.st.Update(func(t *store.Txn) error {
+		if err := t.Put(newKey, val, 0); err != nil {
+			return err
+		}
+		return t.Delete(oldKey)
+	})
+	if err != nil {
+		if rerr := os.Rename(dst, src); rerr != nil {
+			m.log.Error("repo move rollback failed; restart to reconcile", "op", op, "err", rerr)
+		}
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) trashPath(id string) string { return filepath.Join(m.trashDir, id+".git") }
@@ -432,21 +435,11 @@ func (m *Manager) Restore(id, newName string) (Meta, error) {
 	if m.Exists(name) {
 		return Meta{}, fmt.Errorf("%w: %s (restore under another name)", ErrExists, name)
 	}
-	if err := os.Rename(m.trashPath(id), m.Path(name)); err != nil {
-		return Meta{}, fmt.Errorf("repo: restore %s: %w", id, err)
-	}
 	meta := e.Meta
 	meta.Name = name
-	err = m.st.Update(func(t *store.Txn) error {
-		if err := t.Put(store.KeyRepoMeta(name), meta, 0); err != nil {
-			return err
-		}
-		return t.Delete(store.KeyTrash(id))
-	})
+	err = m.move("restore "+id, m.trashPath(id), m.Path(name),
+		store.KeyRepoMeta(name), meta, store.KeyTrash(id))
 	if err != nil {
-		if rerr := os.Rename(m.Path(name), m.trashPath(id)); rerr != nil {
-			m.log.Error("restore rollback failed", "trash", id, "err", rerr)
-		}
 		return Meta{}, err
 	}
 	_, _ = m.BumpRefGen(name)
