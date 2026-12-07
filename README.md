@@ -81,19 +81,22 @@ git clone https://my.superfund.site/repo/myrepo.git
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
-## functl 
+## functl
 
-The tool `functl` is available to those who are on the admin ssh key list. 
+The tool `functl` is available to those who are on the admin ssh key list.
 
 ```
-functl key add ssh-ed25519....          # Add a key to the allowed keys
-functl key list                         # list keys that can push
-functl key del FINGERPRINT              # remove key by fingerprint
-functl repo lock REPO                   # mark a repository as "locked" (no pushes allowed)
-functl repo unlock REPO                 # mark a repository as unlocked
-functl repo delete REPO                 # Eradicate a repository from the list
-functl ,...
-
+functl key add ssh-ed25519....          # allow a key to push
+functl key list                         # list admin and push keys
+functl key del FINGERPRINT              # remove a key by fingerprint
+functl repo list [--all]                # list repositories (and the trash)
+functl repo lock REPO                   # no pushes, except by admins
+functl repo unlock REPO
+functl repo delete REPO                 # move to the trash; `functl trash restore` undoes it
+functl log [REPO]                       # who pushed what, and every admin change
+functl status
+functl config reload                    # reload config.toml and the keyfile
+functl help                             # everything else
 ```
 
 usage:

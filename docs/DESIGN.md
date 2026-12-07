@@ -670,50 +670,64 @@ Gin's router may not accept `:name` and `:name.git` / `:name.bundle` as siblings
 
 ## 15. `functl`
 
-Admin-only. Output is plain text to the SSH session, and the exit code reflects
-success. Every mutating command writes an event.
+Admin-only. Output is plain text to the SSH session. The exit code is 0 on success, 1 on
+failure and 2 on a usage error. Every mutating command writes an event attributed to the
+admin who ran it, including their remote address. Flags may appear anywhere among the
+arguments. Arguments are split by sshd's strict word parser (§6.2), so text containing
+quotes or shell metacharacters must be quoted.
+
+Implemented (M2):
 
 ```
-functl key add <authorized_keys line>
+functl help [command]
 functl key list
-functl key del <SHA256:fingerprint>
+functl key add <authorized_keys line>       # may be unquoted; words are rejoined
+functl key del <SHA256:fingerprint>         # "SHA256:" prefix optional
 
-functl repo list [--all]                     # --all includes unlisted, mirrors, trash
-functl repo create <name>
+functl repo list [--all]                    # all live repos; --all adds the trash
+functl repo show <name>                     # settings, HEAD, branch/tag counts, path
+functl repo create <name> [--description text] [--unlisted]
 functl repo rename <old> <new>
-functl repo describe <name> <text…>
+functl repo describe <name> <text…>         # raw text; no text clears it
 functl repo visibility <name> public|unlisted
-functl repo set-head <name> <branch>
-functl repo set <name> global-log on|off
-functl repo hooks <name> [--enabled on|off] [--timeout 5m] [--max-output 4MiB] [--reset]
+functl repo set-head <name> <branch>        # branch must exist
+functl repo set <name> global-log on|off|default
+functl repo hooks <name> [--enabled on|off|default] [--timeout 5m|default] [--max-output 4MiB|default] [--reset]
 functl repo lock <name>
 functl repo unlock <name>
-functl repo delete <name>                    # → trash
+functl repo delete <name>                   # → trash
 functl trash list
-functl trash restore <name-ts> [newname]
-functl trash purge [<name-ts>|--expired]
+functl trash restore <id> [newname]
+functl trash purge <id> | --expired
 
-functl mirror list
-functl mirror add <name> <upstream> [--cadence 2h] [--timestamp main,dev] [--token-env VAR | --token-file P | --ssh-key P --known-hosts P]
-functl mirror del <name> [--keep-repo]
-functl mirror sync <name>
-functl mirror convert <name>                 # detach → normal repo
-
-functl log [<repo>] [--since 24h] [--type push] [-n 50]
-functl reindex [<repo>]
-functl gc [<repo>]                           # go-git repack/prune of unreachable loose objects
+functl log [<repo>] [--since 24h] [--type push|repo.] [-n 50] [--before ID]
+functl status
+functl config reload                        # the only way to reload on Windows
 functl cache flush [<repo>]
-functl config reload
-functl status                                # uptime, repo count, index queue, mirror next-runs, hook queue
+```
+
+Planned, and not listed in `functl help` until they exist:
+
+```
+functl mirror list|add|del|sync|convert …   # M6
+functl reindex [<repo>]                     # M5
+functl gc [<repo>]                          # M8
 ```
 
 - `key add` and `key del` edit the keyfile at the text level: append a line, or remove
   lines by fingerprint. Comments and ordering are kept. The write is atomic and leaves a
-  `.bak`. An admin key cannot be added to or removed from the keyfile by `functl`; admin
-  keys live only in `config.toml`.
-- A rename moves the directory, rewrites `meta`, rekeys the event prefix (or records an
-  alias), drops search shards and enqueues a reindex.
-- Trash is purged automatically after `repos.trash_retention`.
+  `.bak`. Admin keys live only in `config.toml`. `key add` refuses an admin key, and
+  `key del` refuses one that is only an admin key.
+- Names that `config.toml` uses for mirrors can't be created, renamed onto, renamed from
+  or deleted with `functl`, because the next reload would fight the change.
+- A rename moves the directory and the metadata, and moves the repo's event log
+  (`ev/r/<old>/` → `ev/r/<new>/`, keeping each entry's TTL). Stored events keep the name
+  they were recorded under. Once search exists (M5), a rename will also drop the repo's
+  shards and enqueue a reindex.
+- `status` will gain index and hook queue depths and mirror next-runs as those
+  milestones land.
+- Trash is purged automatically after `repos.trash_retention`. `trash purge` is
+  permanent and does not ask for confirmation.
 
 ---
 
