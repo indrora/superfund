@@ -1,8 +1,6 @@
 package mirror
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/pem"
 	"net"
 	"os"
@@ -15,6 +13,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/keys/keytest"
 )
 
 // writeFile writes data to a new file in a temp dir and returns its path.
@@ -88,27 +87,13 @@ func TestAuthTokenFileSize(t *testing.T) {
 }
 
 func TestAuthSSHRefusesUnknownHosts(t *testing.T) {
-	_, clientKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	block, err := ssh.MarshalPrivateKey(clientKey, "")
+	block, err := ssh.MarshalPrivateKey(keytest.New(t, "").Private, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	keyFile := writeFile(t, "id_ed25519", pem.EncodeToMemory(block))
 
-	hostKey := func() ssh.PublicKey {
-		pub, _, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		k, err := ssh.NewPublicKey(pub)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return k
-	}
+	hostKey := func() ssh.PublicKey { return keytest.New(t, "").Public }
 	known := hostKey()
 	knownHosts := writeFile(t, "known_hosts", []byte(knownhosts.Line([]string{"git.example"}, known)+"\n"))
 

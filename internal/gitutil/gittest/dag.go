@@ -246,73 +246,12 @@ func (b *builder) rebase(l, child *line) {
 func (b *builder) writeCommit(msg string, files map[string]string, parents []plumbing.Hash) plumbing.Hash {
 	b.dag.Commits++
 	sig := object.Signature{Name: "Gen", Email: "gen@example.com", When: b.tick()}
-	c := &object.Commit{Author: sig, Committer: sig, Message: msg + "\n", TreeHash: b.writeTree(files, ""), ParentHashes: parents}
-	return b.store(c)
-}
-
-// writeTree writes the directory dir ("" for the root) of files.
-func (b *builder) writeTree(files map[string]string, dir string) plumbing.Hash {
-	prefix := ""
-	if dir != "" {
-		prefix = dir + "/"
-	}
-	blobs := map[string]string{}
-	subdirs := map[string]bool{}
+	tree := make(map[string]File, len(files))
 	for p, content := range files {
-		rest, ok := strings.CutPrefix(p, prefix)
-		if !ok {
-			continue
-		}
-		if name, _, nested := strings.Cut(rest, "/"); nested {
-			subdirs[name] = true
-		} else {
-			blobs[rest] = content
-		}
+		tree[p] = File{Mode: filemode.Regular, Content: content}
 	}
-	var entries []object.TreeEntry
-	for name, content := range blobs {
-		entries = append(entries, object.TreeEntry{Name: name, Mode: filemode.Regular, Hash: b.writeBlob(content)})
-	}
-	for name := range subdirs {
-		entries = append(entries, object.TreeEntry{Name: name, Mode: filemode.Dir, Hash: b.writeTree(files, prefix+name)})
-	}
-	// Git's order: by name, with directories compared as "name/".
-	key := func(e object.TreeEntry) string {
-		if e.Mode == filemode.Dir {
-			return e.Name + "/"
-		}
-		return e.Name
-	}
-	sort.Slice(entries, func(i, j int) bool { return key(entries[i]) < key(entries[j]) })
-	return b.store(&object.Tree{Entries: entries})
-}
-
-func (b *builder) writeBlob(content string) plumbing.Hash {
-	obj := b.st.NewEncodedObject()
-	obj.SetType(plumbing.BlobObject)
-	w, err := obj.Writer()
-	if err != nil {
-		b.t.Fatal(err)
-	}
-	_, _ = w.Write([]byte(content))
-	_ = w.Close()
-	h, err := b.st.SetEncodedObject(obj)
-	if err != nil {
-		b.t.Fatal(err)
-	}
-	return h
-}
-
-func (b *builder) store(o interface{ Encode(plumbing.EncodedObject) error }) plumbing.Hash {
-	obj := b.st.NewEncodedObject()
-	if err := o.Encode(obj); err != nil {
-		b.t.Fatal(err)
-	}
-	h, err := b.st.SetEncodedObject(obj)
-	if err != nil {
-		b.t.Fatal(err)
-	}
-	return h
+	c := &object.Commit{Author: sig, Committer: sig, Message: msg + "\n", TreeHash: Files(b.t, b.st, tree), ParentHashes: parents}
+	return Store(b.t, b.st, c)
 }
 
 func (b *builder) setRef(name plumbing.ReferenceName, h plumbing.Hash) {

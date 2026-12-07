@@ -21,8 +21,9 @@ import (
 	"github.com/go-git/go-git/v5/storage/memory"
 
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/gitutil/gittest"
 	"github.com/indrora/superfund/internal/repo"
-	"github.com/indrora/superfund/internal/store"
+	"github.com/indrora/superfund/internal/testenv"
 )
 
 // pusher builds objects on the "client" side and pushes chosen ones,
@@ -40,44 +41,10 @@ type pusher struct {
 func newPusher(t *testing.T) *pusher {
 	t.Helper()
 	logger := log.New(io.Discard)
-	st, err := store.Open("", logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	repos, err := repo.NewManager(filepath.Join(t.TempDir(), "data"), st, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	evlog := events.NewLog(st, 0, func(string) bool { return true })
-	bus := events.NewBus(evlog, logger)
-	t.Cleanup(bus.Close)
+	repos, st := testenv.Repos(t, filepath.Join(t.TempDir(), "data"), logger)
+	evlog, bus := testenv.Events(t, st, logger)
 	return &pusher{t: t, svc: &Service{Repos: repos, Bus: bus, Log: logger}, repos: repos, log: evlog,
 		src: memory.NewStorage(), id: Identity{Admin: true}}
-}
-
-func (p *pusher) store(o interface {
-	Encode(plumbing.EncodedObject) error
-}) plumbing.Hash {
-	obj := p.src.NewEncodedObject()
-	if err := o.Encode(obj); err != nil {
-		p.t.Fatal(err)
-	}
-	h, err := p.src.SetEncodedObject(obj)
-	if err != nil {
-		p.t.Fatal(err)
-	}
-	return h
-}
-
-func (p *pusher) blob(s string) plumbing.Hash {
-	obj := p.src.NewEncodedObject()
-	obj.SetType(plumbing.BlobObject)
-	w, _ := obj.Writer()
-	_, _ = w.Write([]byte(s))
-	_ = w.Close()
-	h, _ := p.src.SetEncodedObject(obj)
-	return h
 }
 
 // commit makes a commit with one file named file (and, if dir isn't "", that
@@ -85,15 +52,15 @@ func (p *pusher) blob(s string) plumbing.Hash {
 // blob hashes.
 func (p *pusher) commit(dir, file string, parents ...plumbing.Hash) []plumbing.Hash {
 	p.n++
-	b := p.blob(fmt.Sprintf("content %d\n", p.n))
-	inner := p.store(&object.Tree{Entries: []object.TreeEntry{{Name: file, Mode: filemode.Regular, Hash: b}}})
+	b := gittest.Blob(p.t, p.src, fmt.Sprintf("content %d\n", p.n))
+	inner := gittest.Store(p.t, p.src, &object.Tree{Entries: []object.TreeEntry{{Name: file, Mode: filemode.Regular, Hash: b}}})
 	root, sub := inner, plumbing.ZeroHash
 	if dir != "" {
 		sub = inner
-		root = p.store(&object.Tree{Entries: []object.TreeEntry{{Name: dir, Mode: filemode.Dir, Hash: sub}}})
+		root = gittest.Store(p.t, p.src, &object.Tree{Entries: []object.TreeEntry{{Name: dir, Mode: filemode.Dir, Hash: sub}}})
 	}
 	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(int64(1000+p.n), 0)}
-	c := p.store(&object.Commit{Author: sig, Committer: sig, Message: fmt.Sprintf("c%d\n", p.n), TreeHash: root, ParentHashes: parents})
+	c := gittest.Store(p.t, p.src, &object.Commit{Author: sig, Committer: sig, Message: fmt.Sprintf("c%d\n", p.n), TreeHash: root, ParentHashes: parents})
 	out := []plumbing.Hash{c, root, b}
 	if !sub.IsZero() {
 		out = append(out, sub)
@@ -356,7 +323,7 @@ func TestDeleteLastBranchWhileRead(t *testing.T) {
 // tag makes an annotated tag of target.
 func (p *pusher) tag(name string, target plumbing.Hash, typ plumbing.ObjectType) plumbing.Hash {
 	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(5000, 0)}
-	return p.store(&object.Tag{Name: name, Tagger: sig, Message: name + "\n", TargetType: typ, Target: target})
+	return gittest.Store(p.t, p.src, &object.Tag{Name: name, Tagger: sig, Message: name + "\n", TargetType: typ, Target: target})
 }
 
 // pushKinds returns the kind of each ref update in the newest push event.
@@ -385,7 +352,7 @@ func TestPushRefRules(t *testing.T) {
 
 	// A first push that lands nothing (a branch at a blob) doesn't leave an
 	// empty repository behind.
-	b := p.blob("not a commit\n")
+	b := gittest.Blob(p.t, p.src, "not a commit\n")
 	out := p.push([]command{{zero, b, "refs/heads/blob"}}, []plumbing.Hash{b})
 	if !strings.Contains(out, "ng refs/heads/blob branches must point at commits") {
 		t.Fatalf("branch at blob: %q", out)

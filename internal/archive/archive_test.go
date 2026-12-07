@@ -23,6 +23,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/gitutil/gittest"
 )
 
 // testRepo makes a bare repo on disk with one commit: a file, an executable
@@ -34,45 +35,14 @@ func testRepo(t *testing.T) (*git.Repository, *object.Commit) {
 		t.Fatal(err)
 	}
 	st := r.Storer
-	blob := func(s string) plumbing.Hash {
-		o := st.NewEncodedObject()
-		o.SetType(plumbing.BlobObject)
-		w, _ := o.Writer()
-		_, _ = io.WriteString(w, s)
-		_ = w.Close()
-		h, err := st.SetEncodedObject(o)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return h
-	}
-	tree := func(entries ...object.TreeEntry) plumbing.Hash {
-		o := st.NewEncodedObject()
-		if err := (&object.Tree{Entries: entries}).Encode(o); err != nil {
-			t.Fatal(err)
-		}
-		h, err := st.SetEncodedObject(o)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return h
-	}
-	sub := tree(object.TreeEntry{Name: "run.sh", Mode: filemode.Executable, Hash: blob("#!/bin/sh\necho hi\n")})
-	root := tree(
-		object.TreeEntry{Name: "README", Mode: filemode.Regular, Hash: blob("hello\n")},
+	sub := gittest.Tree(t, st, object.TreeEntry{Name: "run.sh", Mode: filemode.Executable, Hash: gittest.Blob(t, st, "#!/bin/sh\necho hi\n")})
+	root := gittest.Tree(t, st,
+		object.TreeEntry{Name: "README", Mode: filemode.Regular, Hash: gittest.Blob(t, st, "hello\n")},
 		object.TreeEntry{Name: "bin", Mode: filemode.Dir, Hash: sub},
-		object.TreeEntry{Name: "link", Mode: filemode.Symlink, Hash: blob("README")},
+		object.TreeEntry{Name: "link", Mode: filemode.Symlink, Hash: gittest.Blob(t, st, "README")},
 	)
 	sig := object.Signature{Name: "T", Email: "t@example.com", When: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	c := &object.Commit{Author: sig, Committer: sig, Message: "init\n", TreeHash: root}
-	o := st.NewEncodedObject()
-	if err := c.Encode(o); err != nil {
-		t.Fatal(err)
-	}
-	ch, err := st.SetEncodedObject(o)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ch := gittest.Store(t, st, &object.Commit{Author: sig, Committer: sig, Message: "init\n", TreeHash: root})
 	if err := st.SetReference(plumbing.NewHashReference("refs/heads/main", ch)); err != nil {
 		t.Fatal(err)
 	}

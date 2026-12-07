@@ -23,6 +23,7 @@ import (
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
+	"github.com/indrora/superfund/internal/testenv"
 )
 
 type fixture struct {
@@ -36,15 +37,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	logger := log.New(io.Discard)
 	root := t.TempDir()
-	st, err := store.Open("", logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	repos, err := repo.NewManager(root, st, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
+	repos, st := testenv.Repos(t, root, logger)
 	cfg := config.Default()
 	svc, err := New(Options{Dir: filepath.Join(root, "index"), Repos: repos, Store: st,
 		Config: func() *config.Config { return cfg }, Log: logger})
@@ -98,9 +91,6 @@ func (f *fixture) commit(name, branch string, files map[string]string, when time
 	bare, err := git.PlainOpen(f.repos.Path(name))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if err := bare.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName(branch), h)); err == nil {
-		// Objects first: fetch them, then the ref above is valid.
 	}
 	_ = bare.DeleteRemote("wt")
 	if _, err := bare.CreateRemote(&gitconfig.RemoteConfig{Name: "wt", URLs: []string{wtDir}}); err != nil {

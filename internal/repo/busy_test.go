@@ -13,6 +13,8 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
+
+	"github.com/indrora/superfund/internal/gitutil/gittest"
 )
 
 // seedPacked creates repo name holding one commit, stored only in a pack
@@ -27,21 +29,8 @@ func seedPacked(t *testing.T, m *Manager, name string, withRef bool) plumbing.Ha
 	if err != nil {
 		t.Fatal(err)
 	}
-	encode := func(o interface {
-		Encode(plumbing.EncodedObject) error
-	}) plumbing.Hash {
-		eo := r.Storer.NewEncodedObject()
-		if err := o.Encode(eo); err != nil {
-			t.Fatal(err)
-		}
-		h, err := r.Storer.SetEncodedObject(eo)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return h
-	}
 	sig := object.Signature{Name: "a", Email: "a@example.com", When: time.Unix(1, 0)}
-	commit := encode(&object.Commit{Author: sig, Committer: sig, Message: "m", TreeHash: encode(&object.Tree{})})
+	commit := gittest.Store(t, r.Storer, &object.Commit{Author: sig, Committer: sig, Message: "m", TreeHash: gittest.Tree(t, r.Storer)})
 	ref := plumbing.NewHashReference("refs/heads/main", commit)
 	if err := r.Storer.SetReference(ref); err != nil {
 		t.Fatal(err)

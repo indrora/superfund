@@ -12,26 +12,13 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/memory"
-)
 
-// blob stores a blob and returns its id.
-func blob(t *testing.T, st *memory.Storage, content string) plumbing.Hash {
-	t.Helper()
-	o := st.NewEncodedObject()
-	o.SetType(plumbing.BlobObject)
-	w, _ := o.Writer()
-	_, _ = w.Write([]byte(content))
-	_ = w.Close()
-	h, err := st.SetEncodedObject(o)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return h
-}
+	"github.com/indrora/superfund/internal/gitutil/gittest"
+)
 
 func TestApplyCommand(t *testing.T) {
 	st := memory.NewStorage()
-	a, b, c := blob(t, st, "a"), blob(t, st, "b"), blob(t, st, "c")
+	a, b, c := gittest.Blob(t, st, "a"), gittest.Blob(t, st, "b"), gittest.Blob(t, st, "c")
 	ref := plumbing.ReferenceName("refs/tags/x")
 	zero := plumbing.ZeroHash
 
@@ -140,7 +127,7 @@ func TestReadCommands(t *testing.T) {
 // command line decide whether a report-status is sent and how.
 func TestReceiveSessionReport(t *testing.T) {
 	st := memory.NewStorage()
-	a := blob(t, st, "a")
+	a := gittest.Blob(t, st, "a")
 	z := plumbing.ZeroHash.String()
 	for _, tc := range []struct {
 		caps   string
@@ -174,20 +161,11 @@ func TestIsAncestor(t *testing.T) {
 	n := 0
 	mk := func(parents ...plumbing.Hash) plumbing.Hash {
 		n++ // distinct messages, or identical commits would share a hash
-		c := &object.Commit{
+		return gittest.Store(t, st, &object.Commit{
 			Message:      fmt.Sprintf("commit %d", n),
 			TreeHash:     plumbing.ZeroHash,
 			ParentHashes: parents,
-		}
-		o := st.NewEncodedObject()
-		if err := c.Encode(o); err != nil {
-			t.Fatal(err)
-		}
-		h, err := st.SetEncodedObject(o)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return h
+		})
 	}
 	root := mk()
 	left := mk(root)

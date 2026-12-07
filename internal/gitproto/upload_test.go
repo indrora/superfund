@@ -14,6 +14,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/format/pktline"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/memory"
+
+	"github.com/indrora/superfund/internal/gitutil/gittest"
 )
 
 // serverRepo is a small repository for upload-pack tests:
@@ -29,25 +31,12 @@ type serverRepo struct {
 func newServerRepo(t *testing.T) *serverRepo {
 	t.Helper()
 	st := memory.NewStorage()
-	put := func(o interface {
-		Encode(plumbing.EncodedObject) error
-	}) plumbing.Hash {
-		obj := st.NewEncodedObject()
-		if err := o.Encode(obj); err != nil {
-			t.Fatal(err)
-		}
-		h, err := st.SetEncodedObject(obj)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return h
-	}
 	n := 0
 	commit := func(content string, parents ...plumbing.Hash) plumbing.Hash {
 		n++
-		tree := put(&object.Tree{Entries: []object.TreeEntry{{Name: "f", Mode: filemode.Regular, Hash: blob(t, st, content)}}})
+		tree := gittest.Store(t, st, &object.Tree{Entries: []object.TreeEntry{{Name: "f", Mode: filemode.Regular, Hash: gittest.Blob(t, st, content)}}})
 		sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(int64(1000+n), 0)}
-		return put(&object.Commit{Author: sig, Committer: sig, Message: content, TreeHash: tree, ParentHashes: parents})
+		return gittest.Store(t, st, &object.Commit{Author: sig, Committer: sig, Message: content, TreeHash: tree, ParentHashes: parents})
 	}
 	r := &serverRepo{st: st}
 	r.root = commit("root\n")
@@ -55,7 +44,7 @@ func newServerRepo(t *testing.T) *serverRepo {
 	r.tip = commit("tip\n", r.base)
 	r.hidden = commit("hidden\n", r.base)
 	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(5000, 0)}
-	r.tag = put(&object.Tag{Name: "v1", Tagger: sig, Message: "v1\n", TargetType: plumbing.CommitObject, Target: r.base})
+	r.tag = gittest.Store(t, st, &object.Tag{Name: "v1", Tagger: sig, Message: "v1\n", TargetType: plumbing.CommitObject, Target: r.base})
 
 	for _, ref := range []*plumbing.Reference{
 		plumbing.NewHashReference("refs/heads/main", r.tip),

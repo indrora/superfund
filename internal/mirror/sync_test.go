@@ -21,8 +21,10 @@ import (
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/githost"
+	"github.com/indrora/superfund/internal/gitutil/gittest"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
+	"github.com/indrora/superfund/internal/testenv"
 	"github.com/indrora/superfund/internal/web"
 )
 
@@ -41,26 +43,11 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	logger := log.New(io.Discard)
-	newManager := func() (*repo.Manager, *store.Store) {
-		st, err := store.Open("", logger)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = st.Close() })
-		m, err := repo.NewManager(t.TempDir(), st, logger)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return m, st
-	}
-
-	upRepos, upStore := newManager()
+	upRepos, upStore := testenv.Repos(t, t.TempDir(), logger)
 	if _, err := upRepos.Create("up", repo.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	evlog := events.NewLog(upStore, 0, func(string) bool { return true })
-	bus := events.NewBus(evlog, logger)
-	t.Cleanup(bus.Close)
+	evlog, bus := testenv.Events(t, upStore, logger)
 	cfg := config.Default()
 	srv, err := web.New(web.Options{
 		Repos: upRepos, Git: &githost.Service{Repos: upRepos, Bus: bus, Log: logger},
@@ -76,7 +63,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 
-	localRepos, localStore := newManager()
+	localRepos, localStore := testenv.Repos(t, t.TempDir(), logger)
 	if _, err := localRepos.Create("mirror", repo.CreateOptions{Mirror: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -93,34 +80,13 @@ func newEnv(t *testing.T) *env {
 func (e *env) commit(msg string, parent plumbing.Hash, when time.Time) plumbing.Hash {
 	e.t.Helper()
 	st := e.upstream.Storer
-	store := func(o plumbing.EncodedObject) plumbing.Hash {
-		h, err := st.SetEncodedObject(o)
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		return h
-	}
-	blob := st.NewEncodedObject()
-	blob.SetType(plumbing.BlobObject)
-	w, _ := blob.Writer()
-	_, _ = io.WriteString(w, msg+"\n")
-	_ = w.Close()
-	bh := store(blob)
-	to := st.NewEncodedObject()
-	if err := (&object.Tree{Entries: []object.TreeEntry{{Name: "file.txt", Mode: filemode.Regular, Hash: bh}}}).Encode(to); err != nil {
-		e.t.Fatal(err)
-	}
-	th := store(to)
+	th := gittest.Tree(e.t, st, object.TreeEntry{Name: "file.txt", Mode: filemode.Regular, Hash: gittest.Blob(e.t, st, msg+"\n")})
 	sig := object.Signature{Name: "U", Email: "u@example.com", When: when}
 	c := &object.Commit{Author: sig, Committer: sig, Message: msg, TreeHash: th}
 	if !parent.IsZero() {
 		c.ParentHashes = []plumbing.Hash{parent}
 	}
-	co := st.NewEncodedObject()
-	if err := c.Encode(co); err != nil {
-		e.t.Fatal(err)
-	}
-	return store(co)
+	return gittest.Store(e.t, st, c)
 }
 
 func (e *env) setUp(ref string, h plumbing.Hash) {
