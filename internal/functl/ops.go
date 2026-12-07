@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/indrora/superfund/internal/config"
@@ -116,6 +117,7 @@ func logCmd(c *call) error {
 	typ := fs.String("type", "", `event type, or a prefix ending in "." (e.g. repo.)`)
 	n := fs.Int("n", 50, "how many events")
 	before := fs.String("before", "", "continue from this event ID")
+	verbose := fs.Bool("v", false, "show each event's full payload (hook output included)")
 	pos, err := c.parse(fs, 0, 1)
 	if err != nil {
 		return err
@@ -144,6 +146,15 @@ func logCmd(c *call) error {
 		c.printf("no events\n")
 		return nil
 	}
+	if *verbose {
+		for _, ev := range evs {
+			c.printEventLong(ev)
+		}
+		if next != "" {
+			c.printf("more: functl log %s-v --before %s\n", repoArg(q.Repo), next)
+		}
+		return nil
+	}
 	tw := c.table()
 	fmt.Fprintln(tw, "TIME\tTYPE\tREPO\tBY\tFROM\tDETAILS")
 	for _, ev := range evs {
@@ -164,6 +175,53 @@ func logCmd(c *call) error {
 		c.printf("\nmore: functl log %s--before %s\n", repoArg(q.Repo), next)
 	}
 	return nil
+}
+
+// printEventLong prints one event with its whole payload, for log -v. Hook
+// output is shown as an indented block; everything else as its JSON.
+func (c *call) printEventLong(ev events.Event) {
+	r := ev.Repo
+	if r == "" {
+		r = "-"
+	}
+	c.printf("%s  %s  %s  by %s", fmtTime(ev.Time), ev.Type, r, actor(ev.Actor))
+	if ev.Actor.RemoteAddr != "" {
+		c.printf(" from %s", ev.Actor.RemoteAddr)
+	}
+	c.printf("  [%s]\n    %s\n", ev.ID, terminalSafe(ev.Summary()))
+	var d events.HookRunData
+	switch {
+	case ev.Type == events.TypeHookRun && ev.Decode(&d) == nil:
+		if d.Error != "" {
+			c.printf("    error: %s\n", terminalSafe(d.Error))
+		}
+		out := strings.TrimRight(d.Output, "\r\n")
+		if out == "" {
+			c.printf("    (no output)\n")
+		}
+		for line := range strings.SplitSeq(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+			if out != "" {
+				c.printf("    | %s\n", terminalSafe(line))
+			}
+		}
+	case len(ev.Data) > 0:
+		c.printf("    %s\n", terminalSafe(string(ev.Data)))
+	}
+	c.printf("\n")
+}
+
+// terminalSafe replaces control characters (escape sequences included) so
+// text a pusher controls, like hook output, can't drive the admin's terminal.
+func terminalSafe(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\t' {
+			return r
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return '?'
+		}
+		return r
+	}, s)
 }
 
 func actor(a events.Actor) string {

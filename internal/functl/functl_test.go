@@ -274,6 +274,24 @@ func TestLogStatusReloadCache(t *testing.T) {
 	}
 	fx.fail(2, "bad --since", "log", "--since", "soon")
 
+	// -v shows hook output, with control characters defused.
+	ev, err := events.New(events.TypeHookRun, "a", events.SystemActor, events.HookRunData{
+		Ref: "refs/heads/main", SHA: "0123456789abcdef", Exit: 1, Duration: "5ms",
+		Output: "building\n\x1b]0;pwned\x07done\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.b.Bus.Publish(ev); err != nil {
+		t.Fatal(err)
+	}
+	out = fx.ok("log", "a", "-v", "--type", "hook.")
+	if !strings.Contains(out, "    | building") || !strings.Contains(out, "    | ?]0;pwned?done") || strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("log -v:\n%q", out)
+	}
+	if !strings.Contains(out, "main at 0123456: exit 1 in 5ms") {
+		t.Fatalf("log -v summary:\n%s", out)
+	}
+
 	if out := fx.ok("status"); !strings.Contains(out, "3 public, 0 unlisted, 1 mirrors") || !strings.Contains(out, "uptime") {
 		t.Fatalf("status:\n%s", out)
 	}

@@ -113,7 +113,7 @@ func New(b Backend) *Functl {
 		{group: "Trash", path: "trash restore", args: "<id> [newname]", help: "bring a deleted repository back", run: trashRestore},
 		{group: "Trash", path: "trash purge", args: "<id> | --expired", help: "delete permanently", run: trashPurge},
 
-		{group: "Operations", path: "log", args: "[repo] [--since 24h] [--type push] [-n 50] [--before ID]", help: "show the event log, newest first", run: logCmd},
+		{group: "Operations", path: "log", args: "[repo] [--since 24h] [--type push] [-n 50] [--before ID] [-v]", help: "show the event log, newest first", run: logCmd},
 		{group: "Operations", path: "status", help: "show server status", run: status},
 		{group: "Operations", path: "config reload", help: "reload config.toml and the keyfile", run: configReload},
 		{group: "Operations", path: "reindex", args: "[repo]", help: "rebuild the search index (all repositories if none given)", run: reindex},
