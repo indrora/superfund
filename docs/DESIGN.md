@@ -692,6 +692,22 @@ Gin's router may not accept `:name` and `:name.git` / `:name.bundle` as siblings
   the partial file is discarded. `singleflight` ensures concurrent identical requests do
   the work once. LRU eviction by atime keeps the total under `cache.archive_max`.
 
+**As implemented (M4, `internal/archive`):**
+
+- Routes: `/repo/NAME/snapshot/NAME-REF.zip|.tar.gz` (`.tgz` too). `?h=` wins over the ref in
+  the file name, so branch names containing `/` still work; a file name without the
+  `NAME-` prefix means the default branch. `/repo/NAME.bundle` bundles every branch and
+  tag plus `HEAD` (so `git clone x.bundle` checks out the default branch); `?h=` limits it
+  to one branch or tag. `refs/superfund/*` is never bundled.
+- Cache files: `cache/archives/<repo>/<sha>.<ext>` and `<sha256(ref lines)[:32]>.bundle`.
+  LRU uses **mtime**, bumped on every hit, because atime is often disabled. Eviction runs
+  after each new file is stored. Followers of a failed shared build (first client hung up)
+  build their own copy uncached rather than fail.
+- Snapshots keep git modes (755/644), store symlinks as symlinks, skip submodules, and
+  carry the commit ID in the zip comment / tar pax header, like `git archive`.
+- Downloads are exempt from the 30 s page deadline. A repo's archives are deleted when it
+  is renamed or deleted. `cache.archive_max = 0` disables caching (built every time).
+
 ---
 
 ## 15. `functl`
