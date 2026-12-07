@@ -11,10 +11,12 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
-// TestBigRepoPathLog checks PathLog against `git log -- path` on a large real
-// repository and reports how long each walk takes. It is skipped unless
-// SUPERFUND_BIGREPO names a clone (bare is fine); the Go repository is the
-// reference:
+// TestBigRepoPathLog is an opt-in check of PathLog against `git log -- path`
+// on a large real repository, the Go repository, reporting how long each walk
+// takes. The synthetic histories in dag_test.go cover the same logic on every
+// run; this one shows it holds, and stays fast, at ~70k commits. It is
+// skipped unless SUPERFUND_BIGREPO names a clone of the Go repository (bare
+// is fine):
 //
 //	git clone --bare https://github.com/golang/go.git golang.git
 //	SUPERFUND_BIGREPO=$PWD/golang.git go test -run BigRepo -v ./internal/gitutil
