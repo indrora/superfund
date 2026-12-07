@@ -15,14 +15,14 @@ func keyList(c *call) error {
 	tw := c.table()
 	fmt.Fprintln(tw, "ROLE\tFINGERPRINT\tTYPE\tNAME")
 	for _, k := range c.b.Admins().Keys() {
-		fmt.Fprintf(tw, "admin\t%s\t%s\t%s\n", k.Fingerprint, k.Pub.Type(), k.Name())
+		row(tw, "admin", k.Fingerprint, k.Pub.Type(), k.Name())
 	}
 	for _, k := range c.b.Keys.Set().Keys() {
 		role := "push"
 		if c.b.Admins().Has(k.Fingerprint) {
 			role = "push+admin"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", role, k.Fingerprint, k.Pub.Type(), k.Name())
+		row(tw, role, k.Fingerprint, k.Pub.Type(), k.Name())
 	}
 	return tw.Flush()
 }

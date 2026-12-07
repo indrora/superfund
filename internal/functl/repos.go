@@ -24,7 +24,7 @@ func repoList(c *call) error {
 	tw := c.table()
 	fmt.Fprintln(tw, "NAME\tVISIBILITY\tFLAGS\tCREATED\tDESCRIPTION")
 	for _, m := range metas {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", m.Name, m.Visibility, flags(m), fmtTime(m.Created), m.Description)
+		row(tw, m.Name, string(m.Visibility), flags(m), fmtTime(m.Created), m.Description)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -84,19 +84,19 @@ func repoShow(c *call) error {
 	cfg := c.b.Config().Server.Hooks
 
 	tw := c.table()
-	row := func(k, v string) { fmt.Fprintf(tw, "%s\t%s\n", k, v) }
-	row("name", m.Name)
-	row("description", m.Description)
-	row("visibility", string(m.Visibility))
-	row("mirror", fmtBool(&m.Mirror))
-	row("locked", fmtBool(&m.Locked))
-	row("global log", fmt.Sprintf("%v (%s)", m.ShowInGlobalLog(), fmtBool(m.GlobalLog)))
-	row("created", fmtTime(m.Created))
-	row("HEAD", headStr)
-	row("branches / tags", fmt.Sprintf("%d / %d", branches, tags))
-	row("ref generation", fmt.Sprint(gen))
-	row("hooks", hookSummary(m.Hooks, cfg))
-	row("path", c.b.Repos.Path(m.Name))
+	field := func(k, v string) { row(tw, k, v) }
+	field("name", m.Name)
+	field("description", m.Description)
+	field("visibility", string(m.Visibility))
+	field("mirror", fmtBool(&m.Mirror))
+	field("locked", fmtBool(&m.Locked))
+	field("global log", fmt.Sprintf("%v (%s)", m.ShowInGlobalLog(), fmtBool(m.GlobalLog)))
+	field("created", fmtTime(m.Created))
+	field("HEAD", headStr)
+	field("branches / tags", fmt.Sprintf("%d / %d", branches, tags))
+	field("ref generation", fmt.Sprint(gen))
+	field("hooks", hookSummary(m.Hooks, cfg))
+	field("path", c.b.Repos.Path(m.Name))
 	return tw.Flush()
 }
 

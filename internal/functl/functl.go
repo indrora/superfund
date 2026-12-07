@@ -226,6 +226,25 @@ func (c *call) printf(format string, args ...any) { fmt.Fprintf(c.out, format, a
 // table returns a tabwriter on the output; call Flush when done.
 func (c *call) table() *tabwriter.Writer { return tabwriter.NewWriter(c.out, 0, 0, 2, ' ', 0) }
 
+// row writes one table row: the cells, each flattened, separated by tabs.
+// Always use it (not Fprintf) for rows that hold outside text.
+func row(w io.Writer, cells ...string) {
+	flat := make([]string, len(cells)) // leave the caller's slice alone
+	for i, s := range cells {
+		flat[i] = oneLine(s)
+	}
+	fmt.Fprintln(w, strings.Join(flat, "\t"))
+}
+
+// lineBreaks are what oneLine replaces: a line break inside a cell or a
+// one-line field would forge a row of its own (a mirror error ending in
+// "\nfake-repo\tok"), and a tab would shift the columns after it.
+// terminalSafe lets \n and \t through for output meant to have them.
+var lineBreaks = strings.NewReplacer("\r\n", "⏎", "\n", "⏎", "\r", "⏎", "\t", " ")
+
+// oneLine flattens s for a table cell or a one-line field.
+func oneLine(s string) string { return lineBreaks.Replace(s) }
+
 // parse parses flags that may appear anywhere among the positional
 // arguments, and checks the positional count is within [minPos, maxPos]
 // (maxPos < 0 means unlimited).
