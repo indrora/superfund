@@ -585,7 +585,6 @@ type commitsPage struct {
 	Page    int
 	More    bool
 	Partial bool // path history: the search stopped before the root
-	RowH    int
 }
 
 // PageURL links to another page of the same history.
@@ -646,14 +645,22 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 			return
 		}
 		data.All = c.Query("all") == "1"
-		tips := []plumbing.Hash{page.Rev.Commit.Hash}
+		view, tips := graphView(page.Rev), []plumbing.Hash{page.Rev.Commit.Hash}
 		if data.All {
 			if all := tipsOf(branches, tags); len(all) > 0 {
-				tips = all
+				view, tips = graphViewAll, all
 			}
 		}
-		data.Graph, data.RowH = true, graphRowH
-		data.Rows, data.More, err = graphPage(c.Request.Context(), r, tips, skip, commitsPerPage, refLabels(branches, tags))
+		data.Graph = true
+		data.Rows, data.More, err = s.graphPage(c.Request.Context(), r, name, view, tips, skip, commitsPerPage)
+		if errors.Is(err, context.Canceled) {
+			c.Abort() // the client went away: nobody to render for, nothing to log
+			return
+		}
+		labels := refLabels(branches, tags)
+		for i := range data.Rows {
+			data.Rows[i].Refs = labels[data.Rows[i].Commit.Hash.String()]
+		}
 	}
 	if err != nil {
 		s.serverError(c, err)

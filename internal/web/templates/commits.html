@@ -6,11 +6,24 @@
   {{else}}<a class="button small" href="{{.AllURL}}" title="{{if .All}}Show only the selected ref's history{{else}}Show every branch and tag in one graph{{end}}">{{if .All}}Selected ref only{{else}}All branches{{end}}</a>{{end}}
 </div>
 <div class="box">
+{{if .Graph}}{{/* Shared pieces of every graph row; app.js's <sf-graph> places
+copies with CSS (style.css). One lane wide (14px), rows 34px, mid 17; lines
+overdraw the row by 1px so rows join without gaps. */}}
+<svg class="graph-defs" aria-hidden="true" focusable="false"><defs>
+<path id="gf-v" d="M0 -1V35"/>
+<path id="gf-in" d="M0 -1V17"/>
+<path id="gf-out" d="M0 17V35"/>
+<path id="gf-cin" d="M0 -1C0 8 14 8 14 17" vector-effect="non-scaling-stroke"/>
+<path id="gf-cout" d="M0 17C0 26 14 26 14 35" vector-effect="non-scaling-stroke"/>
+<path id="gf-stub" d="M0 17V24"/>
+<circle id="gf-node" cy="17" r="4"/>
+<circle id="gf-merge" cy="17" r="3"/>
+</defs></svg>{{end}}
 <table class="list commits{{if .Graph}} graph{{end}}">
   <tbody>
   {{range .Rows}}
   <tr>
-    {{if $.Graph}}<td class="graph"><svg width="{{.Width}}" height="{{$.RowH}}" viewBox="0 0 {{.Width}} {{$.RowH}}" aria-hidden="true" focusable="false">{{range .Lines}}<path class="{{.Class}}" d="{{.D}}"/>{{end}}<circle class="{{.Class}}{{if .Merge}} merge{{end}}" cx="{{.NodeX}}" cy="{{.NodeY}}" r="{{.NodeR}}"/></svg></td>{{end}}
+    {{if $.Graph}}<td class="graph"><sf-graph data-g="{{.G}}"></sf-graph></td>{{end}}
     <td class="msg">{{range .Refs}}<a class="reflabel {{.Kind}}" href="/repo/{{$.Repo.Name}}/commits?h={{.Query}}">{{.Name}}</a>{{end}}<a href="/repo/{{$.Repo.Name}}/commit/{{.Commit.Hash}}">{{subject .Commit.Message}}</a></td>
     <td class="right sigcell">{{template "sigbadge" .Sig}}</td>
     <td class="who muted" title="{{.Commit.Author.Email}}">{{.Commit.Author.Name}}</td>

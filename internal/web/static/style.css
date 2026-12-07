@@ -281,17 +281,28 @@ table.diff tr.del td { background: var(--del-bg); }
 table.diff tr.del td.ln { background: var(--del-ln); }
 table.diff tr.hunk td { background: var(--hunk-bg); color: var(--muted); padding-top: 2px; padding-bottom: 2px; }
 
-/* Commit graph (graph.go). Rows have a fixed height so each row's SVG slice
-   meets the next; keep 34px in step with graphRowH. */
+/* Commit graph (graph.go, <sf-graph> in app.js). Rows have a fixed height
+   so each row's slice meets the next; keep 34px and 14px in step with
+   graphRowH and graphLaneW, and with the fragments in commits.html. */
 table.graph td { height: 34px; padding-top: 0; padding-bottom: 0; vertical-align: middle; white-space: nowrap; }
 table.graph tr:hover td { background: transparent; }
 table.graph tr:hover td.msg, table.graph tr:hover td.who, table.graph tr:hover td.when { background: #f6f8fa80; }
 table.graph td.graph { padding: 0 4px 0 8px; width: 1px; max-width: 30rem; overflow: hidden; line-height: 0; }
-table.graph td.graph svg { display: block; overflow: visible; }
+table.graph td.graph sf-graph { display: block; }
 table.graph td.msg { max-width: 0; overflow: hidden; text-overflow: ellipsis; }
-td.graph path { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
-td.graph circle { fill: currentColor; stroke: currentColor; stroke-width: 2; }
-td.graph circle.merge { fill: var(--bg); }
+/* Each row is an <svg> of <use>s of the fragments: --x is the lane the
+   fragment starts in, --d how many lanes a curve spans (negative = to the
+   left). Fragments are one lane wide and drawn 1px past the row's edges so
+   rows join without hairline gaps; curves keep a 2px stroke when stretched
+   (vector-effect in the defs). Stroke and fill are inherited by the copies. */
+sf-graph svg { display: block; width: calc(var(--w, 1) * 14px); height: 34px; overflow: visible; }
+sf-graph use {
+  transform: translateX(calc(var(--x, 0) * 14px + 7px)) scaleX(var(--d, 1));
+  fill: none; stroke: currentColor; stroke-width: 2px; stroke-linecap: round;
+}
+sf-graph use.gf-node { fill: currentColor; }
+sf-graph use.gf-merge { fill: var(--bg); }
+svg.graph-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 .g0 { color: var(--blue-6); }
 .g1 { color: var(--orange-6); }
 .g2 { color: var(--teal-6); }

@@ -306,6 +306,8 @@ func (a *App) Run(ctx context.Context) error {
 	a.goLoop(func() { a.Search.Run(ctx) })
 	archiveEvents := a.Bus.Subscribe("archive", 64)
 	a.goLoop(func() { a.archives.Listen(ctx, archiveEvents) })
+	graphEvents := a.Bus.Subscribe("graph", 64) // pushes extend cached commit graphs
+	a.goLoop(func() { a.Web.Listen(ctx, graphEvents) })
 	a.goLoop(func() { a.Mirrors.Run(ctx) })
 	a.goLoop(func() { a.Hooks.Run(ctx) })
 	a.goLoop(func() { a.purgeLoop(ctx) })
