@@ -473,5 +473,9 @@ func (c *Config) RestartRequired(old *Config) []string {
 	if old.Repos.Root != c.Repos.Root {
 		out = append(out, "repos.root")
 	}
+	if old.Repos.Keyfile != c.Repos.Keyfile {
+		// App.Keys is shared without locking; swapping it live would race.
+		out = append(out, "repos.keyfile")
+	}
 	return out
 }

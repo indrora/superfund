@@ -1,0 +1,247 @@
+// Package app wires Superfund's components together and owns their
+// lifecycle: open everything in dependency order, run background loops, apply
+// config reloads, and shut down in reverse order.
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"charm.land/log/v2"
+	"github.com/indrora/superfund/internal/config"
+	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/keys"
+	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/store"
+)
+
+// Background loop intervals.
+const (
+	gcInterval    = 10 * time.Minute
+	purgeInterval = time.Hour
+)
+
+// App is a running Superfund instance.
+type App struct {
+	Log    *log.Logger
+	Store  *store.Store
+	Events *events.Log
+	Bus    *events.Bus
+	Repos  *repo.Manager
+	Keys   *keys.File
+
+	cfg    atomic.Pointer[config.Config]
+	admins atomic.Pointer[keys.Set]
+
+	reloadMu sync.Mutex
+	wg       sync.WaitGroup
+}
+
+// New opens the data root, database, keyfile and repo manager, and
+// reconciles repos on disk with the database and config. On error, anything
+// already opened is closed.
+func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
+	if cfg == nil {
+		return nil, errors.New("app: nil config")
+	}
+	if logger == nil {
+		logger = log.Default()
+	}
+	a = &App{Log: logger}
+	a.cfg.Store(cfg)
+	defer func() {
+		if err != nil {
+			_ = a.Close()
+		}
+	}()
+
+	admins, err := keys.SetFromLines(cfg.Server.AdminKeys)
+	if err != nil {
+		return nil, fmt.Errorf("server.admin_keys: %w", err)
+	}
+	a.admins.Store(admins)
+
+	if err := os.MkdirAll(cfg.Repos.Root, 0o750); err != nil {
+		return nil, fmt.Errorf("data root: %w", err)
+	}
+	// Badger locks its directory, so a second instance on the same root fails
+	// here instead of corrupting anything.
+	if a.Store, err = store.Open(filepath.Join(cfg.Repos.Root, "db"), logger); err != nil {
+		return nil, err
+	}
+	if a.Repos, err = repo.NewManager(cfg.Repos.Root, a.Store, logger.WithPrefix("repo")); err != nil {
+		return nil, err
+	}
+	a.Events = events.NewLog(a.Store, cfg.Log.Retention.D(), a.showInGlobalLog)
+	a.Bus = events.NewBus(a.Events, logger.WithPrefix("events"))
+
+	if a.Keys, err = keys.OpenFile(cfg.Repos.Keyfile, logger.WithPrefix("keys")); err != nil {
+		return nil, err
+	}
+
+	if err := a.reconcile(cfg); err != nil {
+		return nil, err
+	}
+	logger.Info("ready",
+		"root", cfg.Repos.Root,
+		"keys", a.Keys.Set().Len(),
+		"admins", admins.Len(),
+		"mirrors", len(cfg.Repos.Mirror))
+	if len(cfg.Repos.PushMirror) > 0 {
+		logger.Warn("repos.push_mirror is configured but chain-push is not implemented yet; ignoring it",
+			"count", len(cfg.Repos.PushMirror))
+	}
+	return a, nil
+}
+
+// Config returns the current config. Treat it as read-only.
+func (a *App) Config() *config.Config { return a.cfg.Load() }
+
+// Admins returns the current admin key set.
+func (a *App) Admins() *keys.Set { return a.admins.Load() }
+
+// showInGlobalLog is the events.GlobalLogPolicy: a repo's events go to the
+// global log if its effective global_log setting is on. Unknown repos (e.g.
+// one just deleted) stay out of the global log.
+func (a *App) showInGlobalLog(name string) bool {
+	if a.Repos == nil {
+		return false
+	}
+	meta, err := a.Repos.Get(name)
+	return err == nil && meta.ShowInGlobalLog()
+}
+
+func mirrorNames(cfg *config.Config) []string {
+	out := make([]string, 0, len(cfg.Repos.Mirror))
+	for _, m := range cfg.Repos.Mirror {
+		out = append(out, m.Name)
+	}
+	return out
+}
+
+// reconcile runs repo reconciliation and records what it changed.
+func (a *App) reconcile(cfg *config.Config) error {
+	rep, err := a.Repos.Reconcile(mirrorNames(cfg))
+	if err != nil {
+		return err
+	}
+	note := func(repoName, why string) {
+		ev, err := events.New(events.TypeRepoCreate, repoName, events.SystemActor, events.ChangeData{Note: why})
+		if err == nil {
+			_, _ = a.Bus.Publish(ev)
+		}
+	}
+	for _, n := range rep.Adopted {
+		note(n, "adopted from disk")
+	}
+	for _, n := range rep.CreatedMirrors {
+		note(n, "created for configured mirror")
+	}
+	return nil
+}
+
+// Run starts background work and blocks until ctx is done.
+func (a *App) Run(ctx context.Context) error {
+	if err := a.Keys.Watch(ctx); err != nil {
+		// Not fatal: `functl config reload` and SIGHUP still reload keys.
+		a.Log.Warn("cannot watch keyfile; edits need a reload to take effect", "err", err)
+	}
+	a.goLoop(func() { a.Store.RunGC(ctx, gcInterval) })
+	a.goLoop(func() { a.purgeLoop(ctx) })
+
+	<-ctx.Done()
+	return nil
+}
+
+func (a *App) goLoop(fn func()) {
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		fn()
+	}()
+}
+
+// purgeLoop deletes trash older than repos.trash_retention, once at startup
+// and then every purgeInterval.
+func (a *App) purgeLoop(ctx context.Context) {
+	t := time.NewTicker(purgeInterval)
+	defer t.Stop()
+	for {
+		purged, err := a.Repos.PurgeExpired(a.Config().Repos.TrashRetention.D())
+		if err != nil {
+			a.Log.Error("trash purge failed", "err", err)
+		}
+		for _, e := range purged {
+			ev, err := events.New("admin.trash.purge", e.Name, events.SystemActor,
+				events.ChangeData{Note: "expired", Before: e.ID})
+			if err == nil {
+				_, _ = a.Bus.Publish(ev)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// Reload re-reads config.toml and the keyfile and applies what can change
+// without a restart (DESIGN.md §4). Settings that need a restart are logged
+// and otherwise ignored until then.
+func (a *App) Reload() error {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
+
+	old := a.Config()
+	cfg, err := config.Load(old.Path)
+	if err != nil {
+		return err
+	}
+	admins, err := keys.SetFromLines(cfg.Server.AdminKeys)
+	if err != nil {
+		return fmt.Errorf("server.admin_keys: %w", err)
+	}
+	if changed := cfg.RestartRequired(old); len(changed) > 0 {
+		a.Log.Warn("these settings changed but need a restart to apply", "settings", changed)
+		// Keep running with the values the listeners and data root use.
+		cfg.Server.SSH.Host, cfg.Server.SSH.Port = old.Server.SSH.Host, old.Server.SSH.Port
+		cfg.Server.SSH.HostKey = old.Server.SSH.HostKey
+		cfg.Server.HTTP.Host, cfg.Server.HTTP.Port = old.Server.HTTP.Host, old.Server.HTTP.Port
+		cfg.Server.HTTP.TLSCert, cfg.Server.HTTP.TLSKey = old.Server.HTTP.TLSCert, old.Server.HTTP.TLSKey
+		cfg.Server.HTTP.AutocertDomains = old.Server.HTTP.AutocertDomains
+		cfg.Repos.Root = old.Repos.Root
+		cfg.Repos.Keyfile = old.Repos.Keyfile
+	}
+	if err := a.reconcile(cfg); err != nil {
+		return err
+	}
+	if err := a.Keys.Reload(); err != nil {
+		return err
+	}
+
+	a.admins.Store(admins)
+	a.Events.SetRetention(cfg.Log.Retention.D())
+	a.cfg.Store(cfg)
+	a.Log.Info("configuration reloaded", "keys", a.Keys.Set().Len(), "admins", admins.Len(), "mirrors", len(cfg.Repos.Mirror))
+	return nil
+}
+
+// Close waits for background loops (Run's ctx must be done first) and closes
+// everything in reverse order of opening.
+func (a *App) Close() error {
+	a.wg.Wait()
+	if a.Bus != nil {
+		a.Bus.Close()
+	}
+	if a.Store != nil {
+		return a.Store.Close()
+	}
+	return nil
+}
