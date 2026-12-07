@@ -151,7 +151,7 @@ func logCmd(c *call) error {
 			c.printEventLong(ev)
 		}
 		if next != "" {
-			c.printf("more: functl log %s-v --before %s\n", repoArg(q.Repo), next)
+			c.printf("more: functl log %s--before %s\n", moreArgs(q.Repo, *typ, *since, *n, true), next)
 		}
 		return nil
 	}
@@ -172,7 +172,7 @@ func logCmd(c *call) error {
 		return err
 	}
 	if next != "" {
-		c.printf("\nmore: functl log %s--before %s\n", repoArg(q.Repo), next)
+		c.printf("\nmore: functl log %s--before %s\n", moreArgs(q.Repo, *typ, *since, *n, false), next)
 	}
 	return nil
 }
@@ -241,6 +241,25 @@ func repoArg(r string) string {
 		return ""
 	}
 	return r + " "
+}
+
+// moreArgs repeats a log query's filters for its "more:" hint, so following
+// the hint continues the same listing.
+func moreArgs(repo, typ, since string, n int, verbose bool) string {
+	s := repoArg(repo)
+	if typ != "" {
+		s += "--type " + typ + " "
+	}
+	if since != "" {
+		s += "--since " + since + " "
+	}
+	if n != 50 {
+		s += fmt.Sprintf("-n %d ", n)
+	}
+	if verbose {
+		s += "-v "
+	}
+	return s
 }
 
 // --- status / config / cache ---------------------------------------------

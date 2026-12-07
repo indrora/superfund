@@ -263,7 +263,7 @@ func TestLogStatusReloadCache(t *testing.T) {
 		fx.ok("repo", "create", n)
 	}
 	out := fx.ok("log", "-n", "2")
-	if !strings.Contains(out, "more: functl log --before") || strings.Count(out, "repo.create") != 2 {
+	if !strings.Contains(out, "more: functl log -n 2 --before") || strings.Count(out, "repo.create") != 2 {
 		t.Fatalf("log:\n%s", out)
 	}
 	if out := fx.ok("log", "b", "--type", "repo."); !strings.Contains(out, "created by functl") || !strings.Contains(out, "192.0.2.1") {
