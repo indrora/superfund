@@ -42,6 +42,23 @@ func AdvertiseUpload(st storer.Storer, w io.Writer) error {
 	return ar.Encode(w)
 }
 
+// UploadOptions adapts UploadPack to a transport.
+type UploadOptions struct {
+	// Advertise sends the ref advertisement first. SSH does; a smart-HTTP
+	// POST doesn't (the advertisement came from a separate GET).
+	Advertise bool
+	// Stateless is smart-HTTP's mode: a request may end after a flush
+	// without "done". That round is answered (ACK/NAK) and UploadPack
+	// returns; the client sends a fresh request for the next round.
+	Stateless bool
+}
+
+// SSHUpload is UploadOptions for a stateful stream (SSH).
+var SSHUpload = UploadOptions{Advertise: true}
+
+// HTTPUpload is UploadOptions for a smart-HTTP POST.
+var HTTPUpload = UploadOptions{Stateless: true}
+
 // UploadPack serves one git-upload-pack session: advertise refs, read wants,
 // negotiate common history, send a packfile.
 //
@@ -52,15 +69,19 @@ func AdvertiseUpload(st storer.Storer, w io.Writer) error {
 //
 // stderr receives messages when the client didn't negotiate side-band; it may
 // be nil.
-func UploadPack(ctx context.Context, st storer.Storer, r io.Reader, w, stderr io.Writer) (UploadStats, error) {
+func UploadPack(ctx context.Context, st storer.Storer, r io.Reader, w, stderr io.Writer, opts UploadOptions) (UploadStats, error) {
 	var stats UploadStats
 
+	// The advertisement is built even when not sent: it defines which
+	// objects a client may ask for.
 	ar, tips, err := advertisement(st, uploadCaps(), true)
 	if err != nil {
 		return stats, err
 	}
-	if err := ar.Encode(w); err != nil {
-		return stats, err
+	if opts.Advertise {
+		if err := ar.Encode(w); err != nil {
+			return stats, err
+		}
 	}
 
 	sc := pktline.NewScanner(r)
@@ -124,14 +145,20 @@ func UploadPack(ctx context.Context, st storer.Storer, r io.Reader, w, stderr io
 
 	// --- negotiation ---------------------------------------------------
 	var (
-		commons []plumbing.Hash
-		acked   bool
+		commons  []plumbing.Hash
+		acked    bool
+		sawFlush bool
 	)
 negotiate:
 	for {
 		if !sc.Scan() {
 			if err := sc.Err(); err != nil {
 				return stats, err
+			}
+			if opts.Stateless && sawFlush {
+				// End of one smart-HTTP round; its answer is already sent.
+				stats.Commons = len(commons)
+				return stats, nil
 			}
 			return stats, protoErr("client hung up during negotiation")
 		}
@@ -140,6 +167,7 @@ negotiate:
 		}
 		line := sc.Bytes()
 		if len(line) == 0 {
+			sawFlush = true
 			if !acked {
 				if err := enc.EncodeString("NAK\n"); err != nil {
 					return stats, err

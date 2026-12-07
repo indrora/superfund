@@ -60,7 +60,10 @@ func denied(stderr io.Writer, format string, args ...any) error {
 }
 
 // UploadPack serves a fetch or clone of the named repo.
-func (s *Service) UploadPack(ctx context.Context, name string, id *Identity, r io.Reader, w, stderr io.Writer) error {
+//
+// id is nil for anonymous (HTTP) fetches. opts says how the transport frames
+// the exchange (gitproto.SSHUpload or gitproto.HTTPUpload).
+func (s *Service) UploadPack(ctx context.Context, name string, id *Identity, opts gitproto.UploadOptions, r io.Reader, w, stderr io.Writer) error {
 	if _, err := s.Repos.Get(name); err != nil {
 		return denied(stderr, "repository %q not found", name)
 	}
@@ -68,7 +71,7 @@ func (s *Service) UploadPack(ctx context.Context, name string, id *Identity, r i
 	if err != nil {
 		return err
 	}
-	stats, err := gitproto.UploadPack(ctx, gr.Storer, r, w, stderr)
+	stats, err := gitproto.UploadPack(ctx, gr.Storer, r, w, stderr, opts)
 	who := "anonymous"
 	if id != nil {
 		who = id.Key.Name()

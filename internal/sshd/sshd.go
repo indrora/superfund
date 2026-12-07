@@ -20,6 +20,7 @@ import (
 	"charm.land/wish/v2"
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/githost"
+	"github.com/indrora/superfund/internal/gitproto"
 	"github.com/indrora/superfund/internal/keys"
 	"github.com/indrora/superfund/internal/names"
 )
@@ -174,7 +175,7 @@ func (s *Server) dispatch(sess ssh.Session, id githost.Identity, raw string) int
 			return 1
 		}
 		if args[0] == "git-upload-pack" {
-			err = s.opts.Git.UploadPack(ctx, name, &id, sess, sess, stderr)
+			err = s.opts.Git.UploadPack(ctx, name, &id, gitproto.SSHUpload, sess, sess, stderr)
 		} else {
 			err = s.opts.Git.ReceivePack(ctx, name, id, sess, sess, stderr)
 		}
