@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -17,82 +16,28 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage/memory"
 
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/gitutil/gittest"
 	"github.com/indrora/superfund/internal/names"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
 )
 
-// file is one tree entry for writeTree.
-type file struct {
-	mode    filemode.FileMode
-	content string
-}
+// file is one tree entry; trees are built by hand (gittest.Files) so modes
+// (100755) don't depend on the host OS.
+type file = gittest.File
 
-func reg(s string) file  { return file{filemode.Regular, s} }
-func exe(s string) file  { return file{filemode.Executable, s} }
-func link(s string) file { return file{filemode.Symlink, s} }
-
-// writeTree stores files (slash paths) as nested trees and returns the root.
-// Trees are built by hand so modes (100755) don't depend on the host OS.
-func writeTree(t *testing.T, st storer.EncodedObjectStorer, files map[string]file) plumbing.Hash {
-	t.Helper()
-	entries := map[string]file{}
-	dirs := map[string]map[string]file{}
-	for p, f := range files {
-		if i := strings.IndexByte(p, '/'); i >= 0 {
-			d := p[:i]
-			if dirs[d] == nil {
-				dirs[d] = map[string]file{}
-			}
-			dirs[d][p[i+1:]] = f
-		} else {
-			entries[p] = f
-		}
-	}
-	var tree object.Tree
-	for name, f := range entries {
-		obj := st.NewEncodedObject()
-		obj.SetType(plumbing.BlobObject)
-		w, _ := obj.Writer()
-		_, _ = io.WriteString(w, f.content)
-		_ = w.Close()
-		h, err := st.SetEncodedObject(obj)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tree.Entries = append(tree.Entries, object.TreeEntry{Name: name, Mode: f.mode, Hash: h})
-	}
-	for name, sub := range dirs {
-		tree.Entries = append(tree.Entries, object.TreeEntry{Name: name, Mode: filemode.Dir, Hash: writeTree(t, st, sub)})
-	}
-	// git orders directories as if their names ended in "/".
-	key := func(e object.TreeEntry) string {
-		if e.Mode == filemode.Dir {
-			return e.Name + "/"
-		}
-		return e.Name
-	}
-	sort.Slice(tree.Entries, func(i, j int) bool { return key(tree.Entries[i]) < key(tree.Entries[j]) })
-	obj := st.NewEncodedObject()
-	if err := tree.Encode(obj); err != nil {
-		t.Fatal(err)
-	}
-	h, err := st.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return h
-}
+func reg(s string) file  { return file{Mode: filemode.Regular, Content: s} }
+func exe(s string) file  { return file{Mode: filemode.Executable, Content: s} }
+func link(s string) file { return file{Mode: filemode.Symlink, Content: s} }
 
 func memTree(t *testing.T, files map[string]file) *object.Tree {
 	t.Helper()
 	st := memory.NewStorage()
-	tr, err := object.GetTree(st, writeTree(t, st, files))
+	tr, err := object.GetTree(st, gittest.Files(t, st, files))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,11 +167,8 @@ func TestCheckout(t *testing.T) {
 
 	// A tree with a ".." entry (only a hostile client makes one) is refused.
 	st := memory.NewStorage()
-	inner := writeTree(t, st, map[string]file{"x": reg("pwned")})
-	evil := object.Tree{Entries: []object.TreeEntry{{Name: "..", Mode: filemode.Dir, Hash: inner}}}
-	obj := st.NewEncodedObject()
-	_ = evil.Encode(obj)
-	h, _ := st.SetEncodedObject(obj)
+	inner := gittest.Files(t, st, map[string]file{"x": reg("pwned")})
+	h := gittest.Tree(t, st, object.TreeEntry{Name: "..", Mode: filemode.Dir, Hash: inner})
 	et, _ := object.GetTree(st, h)
 	// (go-git's walker may refuse it before CheckTreePath does; either is fine.)
 	evilDir := t.TempDir()
@@ -302,15 +244,7 @@ func (f *fixture) commit(name, branch string, files map[string]file) string {
 		t.Fatal(err)
 	}
 	sig := object.Signature{Name: "T", Email: "t@example.com", When: time.Now()}
-	c := object.Commit{Author: sig, Committer: sig, Message: "hook test", TreeHash: writeTree(t, r.Storer, files)}
-	obj := r.Storer.NewEncodedObject()
-	if err := c.Encode(obj); err != nil {
-		t.Fatal(err)
-	}
-	h, err := r.Storer.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := gittest.Store(t, r.Storer, &object.Commit{Author: sig, Committer: sig, Message: "hook test", TreeHash: gittest.Files(t, r.Storer, files)})
 	if err := r.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName(branch), h)); err != nil {
 		t.Fatal(err)
 	}

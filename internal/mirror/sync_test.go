@@ -21,6 +21,7 @@ import (
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/githost"
+	"github.com/indrora/superfund/internal/gitutil/gittest"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
 	"github.com/indrora/superfund/internal/web"
@@ -93,34 +94,13 @@ func newEnv(t *testing.T) *env {
 func (e *env) commit(msg string, parent plumbing.Hash, when time.Time) plumbing.Hash {
 	e.t.Helper()
 	st := e.upstream.Storer
-	store := func(o plumbing.EncodedObject) plumbing.Hash {
-		h, err := st.SetEncodedObject(o)
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		return h
-	}
-	blob := st.NewEncodedObject()
-	blob.SetType(plumbing.BlobObject)
-	w, _ := blob.Writer()
-	_, _ = io.WriteString(w, msg+"\n")
-	_ = w.Close()
-	bh := store(blob)
-	to := st.NewEncodedObject()
-	if err := (&object.Tree{Entries: []object.TreeEntry{{Name: "file.txt", Mode: filemode.Regular, Hash: bh}}}).Encode(to); err != nil {
-		e.t.Fatal(err)
-	}
-	th := store(to)
+	th := gittest.Tree(e.t, st, object.TreeEntry{Name: "file.txt", Mode: filemode.Regular, Hash: gittest.Blob(e.t, st, msg+"\n")})
 	sig := object.Signature{Name: "U", Email: "u@example.com", When: when}
 	c := &object.Commit{Author: sig, Committer: sig, Message: msg, TreeHash: th}
 	if !parent.IsZero() {
 		c.ParentHashes = []plumbing.Hash{parent}
 	}
-	co := st.NewEncodedObject()
-	if err := c.Encode(co); err != nil {
-		e.t.Fatal(err)
-	}
-	return store(co)
+	return gittest.Store(e.t, st, c)
 }
 
 func (e *env) setUp(ref string, h plumbing.Hash) {

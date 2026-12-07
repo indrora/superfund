@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/memory"
 
+	"github.com/indrora/superfund/internal/gitutil/gittest"
 	"github.com/indrora/superfund/internal/names"
 )
 
@@ -25,40 +26,6 @@ func TestShortHash(t *testing.T) {
 	}
 }
 
-// put stores an encodable object and returns its hash.
-func put(t *testing.T, st *memory.Storage, o interface {
-	Encode(plumbing.EncodedObject) error
-}) plumbing.Hash {
-	t.Helper()
-	obj := st.NewEncodedObject()
-	if err := o.Encode(obj); err != nil {
-		t.Fatal(err)
-	}
-	h, err := st.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return h
-}
-
-func blob(t *testing.T, st *memory.Storage, content string) plumbing.Hash {
-	t.Helper()
-	obj := st.NewEncodedObject()
-	obj.SetType(plumbing.BlobObject)
-	w, _ := obj.Writer()
-	_, _ = w.Write([]byte(content))
-	_ = w.Close()
-	h, err := st.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return h
-}
-
-func tree(t *testing.T, st *memory.Storage, entries ...object.TreeEntry) plumbing.Hash {
-	return put(t, st, &object.Tree{Entries: entries})
-}
-
 var commitSeq int
 
 // commit makes a commit; each gets a distinct message, so two with the same
@@ -67,18 +34,18 @@ func commit(t *testing.T, st *memory.Storage, tr plumbing.Hash, when time.Time, 
 	commitSeq++
 	sig := object.Signature{Name: "t", Email: "t@example.com", When: when}
 	msg := fmt.Sprintf("commit %d\n", commitSeq)
-	return put(t, st, &object.Commit{Author: sig, Committer: sig, Message: msg, TreeHash: tr, ParentHashes: parents})
+	return gittest.Store(t, st, &object.Commit{Author: sig, Committer: sig, Message: msg, TreeHash: tr, ParentHashes: parents})
 }
 
 func tag(t *testing.T, st *memory.Storage, target plumbing.Hash, typ plumbing.ObjectType) plumbing.Hash {
 	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(1, 0)}
-	return put(t, st, &object.Tag{Name: "v", Tagger: sig, Message: "t\n", Target: target, TargetType: typ})
+	return gittest.Store(t, st, &object.Tag{Name: "v", Tagger: sig, Message: "t\n", Target: target, TargetType: typ})
 }
 
 func TestPeel(t *testing.T) {
 	st := memory.NewStorage()
-	b := blob(t, st, "hi")
-	tr := tree(t, st, object.TreeEntry{Name: "f", Mode: filemode.Regular, Hash: b})
+	b := gittest.Blob(t, st, "hi")
+	tr := gittest.Tree(t, st, object.TreeEntry{Name: "f", Mode: filemode.Regular, Hash: b})
 	c := commit(t, st, tr, time.Unix(100, 0))
 	t1 := tag(t, st, c, plumbing.CommitObject)
 	t2 := tag(t, st, t1, plumbing.TagObject)
@@ -128,7 +95,7 @@ func TestResolveHEAD(t *testing.T) {
 	if _, _, ok := ResolveHEAD(st); ok {
 		t.Error("unborn HEAD resolved")
 	}
-	c := commit(t, st, tree(t, st), time.Unix(1, 0))
+	c := commit(t, st, gittest.Tree(t, st), time.Unix(1, 0))
 	_ = st.SetReference(plumbing.NewHashReference("refs/heads/main", c))
 	if n, h, ok := ResolveHEAD(st); !ok || n != "refs/heads/main" || h != c {
 		t.Errorf("ResolveHEAD = %v %v %v", n, h, ok)
@@ -137,9 +104,9 @@ func TestResolveHEAD(t *testing.T) {
 
 func TestWalkTree(t *testing.T) {
 	st := memory.NewStorage()
-	b := blob(t, st, "x")
-	sub := tree(t, st, object.TreeEntry{Name: "c.txt", Mode: filemode.Regular, Hash: b})
-	root := tree(t, st,
+	b := gittest.Blob(t, st, "x")
+	sub := gittest.Tree(t, st, object.TreeEntry{Name: "c.txt", Mode: filemode.Regular, Hash: b})
+	root := gittest.Tree(t, st,
 		object.TreeEntry{Name: "a", Mode: filemode.Dir, Hash: sub},
 		object.TreeEntry{Name: "ln", Mode: filemode.Symlink, Hash: b},
 		object.TreeEntry{Name: "mod", Mode: filemode.Submodule, Hash: b},
@@ -178,7 +145,7 @@ func TestWalkTree(t *testing.T) {
 	// the plain .git spellings itself; the last three only our rule catches.
 	zwnj := string(rune(0x200c))
 	for _, bad := range []string{".git", ".GIT", "git~1", ".git.", `a\b`, ".g" + zwnj + "it", ".git::$INDEX_ALLOCATION"} {
-		evil := tree(t, st, object.TreeEntry{Name: bad, Mode: filemode.Dir, Hash: sub})
+		evil := gittest.Tree(t, st, object.TreeEntry{Name: bad, Mode: filemode.Dir, Hash: sub})
 		et, _ := object.GetTree(st, evil)
 		err := WalkTree(context.Background(), et, func(Entry) error { return nil })
 		if !errors.Is(err, names.ErrUnsafePath) {
@@ -196,7 +163,7 @@ func TestWalkTree(t *testing.T) {
 
 func TestWalkCommitsAndDateOrder(t *testing.T) {
 	st := memory.NewStorage()
-	tr := tree(t, st)
+	tr := gittest.Tree(t, st)
 	// a <- b <- d, a <- c <- d (merge); c and b share a timestamp.
 	a := commit(t, st, tr, time.Unix(100, 0))
 	b := commit(t, st, tr, time.Unix(200, 0), a)
