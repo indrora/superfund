@@ -14,6 +14,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/memory"
+
+	"github.com/indrora/superfund/internal/gitutil/gittest"
 )
 
 // dag builds commits in a memory repo. parents[i] lists the indexes of
@@ -212,5 +214,51 @@ func TestRefLabels(t *testing.T) {
 	}
 	if got := tipsOf([]refInfo{{Hash: "aa"}}, []refInfo{{Hash: "aa"}, {Hash: "bb"}}); len(got) != 2 {
 		t.Errorf("tips = %v", got)
+	}
+}
+
+// TestGraphSyntheticHistories lays out generated histories (branches nested
+// 2 to 6 deep, merged, rebased or abandoned; internal/gitutil/gittest) and
+// checks the graph is continuous, lists children before parents, and pages
+// to exactly the rows of one long page.
+func TestGraphSyntheticHistories(t *testing.T) {
+	for depth := 2; depth <= 6; depth++ {
+		t.Run(fmt.Sprintf("depth%d", depth), func(t *testing.T) {
+			dag := gittest.Build(t, memory.NewStorage(), gittest.Options{Seed: uint64(depth) * 104729, MainLen: 60 / depth, MaxDepth: depth, BranchPct: 35, SameTime: depth%2 == 0})
+			all, more, err := graphPage(context.Background(), dag.Repo, dag.Tips, 0, 100_000, nil)
+			if err != nil || more {
+				t.Fatalf("graphPage: more=%v err=%v", more, err)
+			}
+			if len(all) < 100 {
+				t.Fatalf("only %d commits", len(all))
+			}
+			t.Logf("%d commits", len(all))
+			checkContinuity(t, all)
+			pos := map[plumbing.Hash]int{}
+			for i, row := range all {
+				pos[row.Commit.Hash] = i
+			}
+			for _, row := range all {
+				for _, p := range row.Commit.ParentHashes {
+					if pos[p] <= pos[row.Commit.Hash] {
+						t.Fatalf("parent %s listed before child %s", p, row.Commit.Hash)
+					}
+				}
+			}
+			for skip := 0; skip < len(all); skip += commitsPerPage {
+				page, more, err := graphPage(context.Background(), dag.Repo, dag.Tips, skip, commitsPerPage, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if wantMore := skip+commitsPerPage < len(all); more != wantMore {
+					t.Fatalf("page at %d: more=%v", skip, more)
+				}
+				for i := range page {
+					if page[i].Commit.Hash != all[skip+i].Commit.Hash || fmt.Sprint(page[i].Lines) != fmt.Sprint(all[skip+i].Lines) {
+						t.Fatalf("page at %d, row %d differs from the long page", skip, i)
+					}
+				}
+			}
+		})
 	}
 }

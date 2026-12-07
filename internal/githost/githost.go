@@ -68,10 +68,13 @@ func (s *Service) UploadPack(ctx context.Context, name string, id *Identity, opt
 	if _, err := s.Repos.Get(name); err != nil {
 		return denied(stderr, "repository %q not found", name)
 	}
-	gr, err := s.Repos.Open(name)
+	// A fetch only reads, and walks a lot of objects: OpenRead is many
+	// times faster for that (gitutil.OpenSnapshot).
+	gr, closeRepo, err := s.Repos.OpenRead(name)
 	if err != nil {
 		return err
 	}
+	defer closeRepo()
 	stats, err := gitproto.UploadPack(ctx, gr.Storer, r, w, stderr, opts)
 	who := "anonymous"
 	if id != nil {

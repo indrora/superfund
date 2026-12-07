@@ -124,24 +124,58 @@ func (p repoPage) PickURL(ref string) string {
 	return u + "?h=" + url.QueryEscape(ref)
 }
 
+// errNoRepo means the name isn't a repository (or isn't a valid name).
+var errNoRepo = errors.New("no such repository")
+
+// closersKey is where a request's open repositories wait to be closed.
+const closersKey = "superfund.closers"
+
+// openNamed validates name, loads its metadata and opens it for this
+// request with OpenRead; dispatch closes it when the request ends. Every
+// page, raw file and download goes through here, so they all agree on
+// what exists.
+func (s *Server) openNamed(c *gin.Context, name string) (repo.Meta, *git.Repository, error) {
+	if err := names.Validate(name); err != nil {
+		return repo.Meta{}, nil, errNoRepo
+	}
+	meta, err := s.opts.Repos.Get(name)
+	if errors.Is(err, repo.ErrNotFound) {
+		return repo.Meta{}, nil, errNoRepo
+	} else if err != nil {
+		return repo.Meta{}, nil, err
+	}
+	r, closeRepo, err := s.opts.Repos.OpenRead(name)
+	if errors.Is(err, repo.ErrNotFound) {
+		return repo.Meta{}, nil, errNoRepo // deleted meanwhile
+	} else if err != nil {
+		return repo.Meta{}, nil, err
+	}
+	closers, _ := c.Get(closersKey)
+	list, _ := closers.([]func() error)
+	c.Set(closersKey, append(list, closeRepo))
+	return meta, r, nil
+}
+
+// releaseRepos closes what openNamed opened for this request.
+func (s *Server) releaseRepos(c *gin.Context) {
+	closers, _ := c.Get(closersKey)
+	list, _ := closers.([]func() error)
+	for _, fn := range list {
+		if err := fn(); err != nil {
+			s.log.Warn("close repository", "path", c.Request.URL.Path, "err", err)
+		}
+	}
+}
+
 // openRepo loads meta, the git repo and the revision for a repo page. It
 // writes the error page itself and returns ok=false on failure. An empty
 // repo gives Rev == nil and ok=true.
 func (s *Server) openRepo(c *gin.Context, name, tab string) (*repoPage, *git.Repository, bool) {
-	if err := names.Validate(name); err != nil {
-		s.notFound(c, "No such repository.")
-		return nil, nil, false
-	}
-	meta, err := s.opts.Repos.Get(name)
-	if errors.Is(err, repo.ErrNotFound) {
+	meta, r, err := s.openNamed(c, name)
+	if errors.Is(err, errNoRepo) {
 		s.notFound(c, "No such repository.")
 		return nil, nil, false
 	} else if err != nil {
-		s.serverError(c, err)
-		return nil, nil, false
-	}
-	r, err := s.opts.Repos.Open(name)
-	if err != nil {
 		s.serverError(c, err)
 		return nil, nil, false
 	}
@@ -250,7 +284,7 @@ func (s *Server) treeView(c *gin.Context, name, rawPath string, summary bool) {
 	for i, e := range entries {
 		entryNames[i] = e.Name
 	}
-	last := s.lastChanges(c.Request.Context(), name, commit, fpath, entryNames)
+	last := s.lastChanges(c.Request.Context(), r, name, commit, fpath, entryNames)
 	for i := range entries {
 		entries[i].Last = last[entries[i].Name]
 	}
@@ -258,7 +292,7 @@ func (s *Server) treeView(c *gin.Context, name, rawPath string, summary bool) {
 	data.Latest = commit
 	if fpath != "" {
 		// The newest commit touching this directory, for the header bar.
-		if cs, _, err := commitPage(r, commit, fpath, 0); err == nil && len(cs) > 0 {
+		if cs, _, _, err := pathPage(c.Request.Context(), r, commit, fpath, 0, 1); err == nil && len(cs) > 0 {
 			data.Latest = cs[0]
 		}
 	}
@@ -402,12 +436,12 @@ func (s *Server) blob(c *gin.Context, name, rawPath string) {
 // raw serves a file's bytes. Text is always text/plain and only a few safe
 // image types get their real type; nothing is ever served as HTML (§14.3).
 func (s *Server) raw(c *gin.Context, name, rawPath string) {
-	if err := names.Validate(name); err != nil || !s.opts.Repos.Exists(name) {
+	_, r, err := s.openNamed(c, name)
+	if errors.Is(err, errNoRepo) {
 		c.String(http.StatusNotFound, "not found\n")
 		return
-	}
-	r, err := s.opts.Repos.Open(name)
-	if err != nil {
+	} else if err != nil {
+		s.log.Error("open repo", "repo", name, "err", err)
 		c.String(http.StatusInternalServerError, "internal server error\n")
 		return
 	}
@@ -474,6 +508,7 @@ type commitsPage struct {
 	All     bool       // graph of every branch and tag
 	Page    int
 	More    bool
+	Partial bool // path history: the search stopped before the root
 	RowH    int
 }
 
@@ -529,12 +564,12 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 	}
 	if fpath != "" {
 		// History of a path: parentage is simplified away, so no graph.
-		cs, more, err := commitPage(r, page.Rev.Commit, fpath, skip)
+		cs, more, partial, err := pathPage(c.Request.Context(), r, page.Rev.Commit, fpath, skip, commitsPerPage)
 		if err != nil {
 			s.serverError(c, err)
 			return
 		}
-		data.Commits, data.More = cs, more
+		data.Commits, data.More, data.Partial = cs, more, partial
 		data.Sigs = map[plumbing.Hash]*sigs.Info{}
 		for _, c := range cs {
 			data.Sigs[c.Hash] = sigs.Commit(c, s.opts.TrustedKey)

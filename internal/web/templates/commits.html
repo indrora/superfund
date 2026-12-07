@@ -41,6 +41,7 @@
 </table>
 {{end}}
 </div>
+{{if .Partial}}<p class="muted">The history search stopped early; older commits may touch this path too.</p>{{end}}
 <nav class="pager">
   {{if gt .Page 1}}<a class="button" href="{{.PageURL (add .Page -1)}}">← Newer</a>{{end}}
   {{if .More}}<a class="button" href="{{.PageURL (add .Page 1)}}">Older →</a>{{end}}

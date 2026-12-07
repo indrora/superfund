@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -11,7 +12,6 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/indrora/superfund/internal/archive"
-	"github.com/indrora/superfund/internal/names"
 )
 
 // fileLabel makes a revision name safe for a download file name: branch
@@ -56,12 +56,11 @@ func (p repoPage) BundleURL() string { return "/repo/" + p.Repo.Name + ".bundle"
 // openForDownload validates the name and opens the repo, writing a plain
 // error response on failure.
 func (s *Server) openForDownload(c *gin.Context, name string) (*git.Repository, bool) {
-	if err := names.Validate(name); err != nil || !s.opts.Repos.Exists(name) {
+	_, r, err := s.openNamed(c, name)
+	if errors.Is(err, errNoRepo) {
 		c.String(http.StatusNotFound, "repository not found\n")
 		return nil, false
-	}
-	r, err := s.opts.Repos.Open(name)
-	if err != nil {
+	} else if err != nil {
 		s.log.Error("open repo", "repo", name, "err", err)
 		c.String(http.StatusInternalServerError, "internal server error\n")
 		return nil, false

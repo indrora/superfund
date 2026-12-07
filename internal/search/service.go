@@ -262,10 +262,11 @@ func (s *Service) IndexRepo(ctx context.Context, name string, force bool) error 
 	} else if err != nil {
 		return err
 	}
-	r, err := s.opts.Repos.Open(name)
+	r, closeRepo, err := s.opts.Repos.OpenRead(name)
 	if err != nil {
 		return err
 	}
+	defer closeRepo()
 	cfg := s.opts.Config()
 	refs, dropped, err := selectRefs(r, cfg.Search.MaxRefsPerRepo, meta.Mirror)
 	if err != nil {

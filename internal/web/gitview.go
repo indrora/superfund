@@ -28,6 +28,11 @@ const (
 	commitsPerPage = 50
 	// maxCommitsSkip bounds pagination depth (page * commitsPerPage).
 	maxCommitsSkip = 50_000
+	// pathScanMax bounds the commits examined for one page of a path's
+	// history; pathWalkBudget bounds the time, well inside the page
+	// deadline. The whole Go repository (70,000 commits) takes about 3s.
+	pathScanMax    = 250_000
+	pathWalkBudget = 10 * time.Second
 )
 
 var (
@@ -210,10 +215,12 @@ func subtreeHashes(c *object.Commit, dir string) map[string]plumbing.Hash {
 }
 
 // lastChanges finds, for each entry of dir, the newest commit (following
-// first parents from c) that changed it. The walk is bounded; entries not
-// resolved by then are left out of the result. Results are cached by commit
-// and dir, which never go stale.
-func (s *Server) lastChanges(ctx context.Context, repoName string, c *object.Commit, dir string, names []string) map[string]*lastChange {
+// first parents from c) that changed it. The walk is bounded by
+// lastChangeWalk commits; entries not resolved by then are left out.
+// Results are cached by commit and dir, which never go stale: also when the
+// bound was hit, since the same walk would stop at the same place again.
+// Only a walk cut short by the request ending isn't remembered.
+func (s *Server) lastChanges(ctx context.Context, r *git.Repository, repoName string, c *object.Commit, dir string, names []string) map[string]*lastChange {
 	key := store.KeyLastChange(repoName, c.Hash.String(), dir)
 	cached := map[string]*lastChange{}
 	if s.opts.Store != nil {
@@ -227,38 +234,40 @@ func (s *Server) lastChanges(ctx context.Context, repoName string, c *object.Com
 		want[n] = true
 	}
 	out := make(map[string]*lastChange, len(names))
+	dirWalker := gitutil.NewPathWalker(r.Storer, dir)
 	cur := c
-	curHashes := subtreeHashes(cur, dir)
-	complete := false
 	for i := 0; i < lastChangeWalk && len(want) > 0; i++ {
 		if ctx.Err() != nil {
-			break
+			return out // not cached: a later request may get further
 		}
 		var parent *object.Commit
-		var parentHashes map[string]plumbing.Hash
 		if cur.NumParents() > 0 {
 			p, err := cur.Parent(0)
 			if err != nil {
 				break
 			}
 			parent = p
-			parentHashes = subtreeHashes(p, dir)
 		}
-		for n := range want {
-			if parent == nil || curHashes[n] != parentHashes[n] {
-				out[n] = &lastChange{Hash: cur.Hash.String(), Subject: subject(cur.Message), When: cur.Committer.When}
-				delete(want, n)
+		// Most commits don't touch this directory at all: comparing its
+		// tree hash settles that without reading the entries.
+		if parent == nil || !dirWalker.Same(cur, parent) {
+			curHashes, parentHashes := subtreeHashes(cur, dir), map[string]plumbing.Hash{}
+			if parent != nil {
+				parentHashes = subtreeHashes(parent, dir)
+			}
+			for n := range want {
+				if parent == nil || curHashes[n] != parentHashes[n] {
+					out[n] = &lastChange{Hash: cur.Hash.String(), Subject: subject(cur.Message), When: cur.Committer.When}
+					delete(want, n)
+				}
 			}
 		}
 		if parent == nil {
 			break
 		}
-		cur, curHashes = parent, parentHashes
+		cur = parent
 	}
-	complete = len(want) == 0
-	// Only cache complete answers: a walk cut short by the request ending
-	// would otherwise be remembered as "unknown" forever.
-	if complete && s.opts.Store != nil && ctx.Err() == nil {
+	if s.opts.Store != nil {
 		_ = s.opts.Store.Put(key, out, 0)
 	}
 	return out
@@ -362,32 +371,30 @@ func listRefs(r *git.Repository) (branches, tags []refInfo, err error) {
 	return branches, tags, nil
 }
 
-// commitPage lists up to commitsPerPage commits from c, skipping skip, and
-// optionally only those touching p. more says whether another page exists.
-func commitPage(r *git.Repository, c *object.Commit, p string, skip int) (out []*object.Commit, more bool, err error) {
-	opts := &git.LogOptions{From: c.Hash, Order: git.LogOrderCommitterTime}
-	if p != "" {
-		opts.PathFilter = func(f string) bool { return f == p || strings.HasPrefix(f, p+"/") }
-	}
-	iter, err := r.Log(opts)
-	if err != nil {
-		return nil, false, err
-	}
-	defer iter.Close()
+// pathPage lists up to n commits that changed p (history simplified as
+// `git log -- p` does), newest first from c, skipping skip. more says there
+// are further pages; partial says the walk stopped early (pathScanMax
+// commits, or pathWalkBudget) so older history may touch p too.
+func pathPage(ctx context.Context, r *git.Repository, c *object.Commit, p string, skip, n int) (out []*object.Commit, more, partial bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, pathWalkBudget)
+	defer cancel()
 	i := 0
-	err = iter.ForEach(func(c *object.Commit) error {
+	_, complete, err := gitutil.PathLog(ctx, r.Storer, c.Hash, p, pathScanMax, func(c *object.Commit) error {
 		if i >= skip {
-			if len(out) == commitsPerPage {
+			if len(out) == n {
 				more = true
-				return storer.ErrStop
+				return gitutil.ErrStop
 			}
 			out = append(out, c)
 		}
 		i++
 		return nil
 	})
-	if errors.Is(err, storer.ErrStop) {
-		err = nil
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return out, false, true, nil
+	case err != nil:
+		return nil, false, false, err
 	}
-	return out, more, err
+	return out, more, !complete, nil
 }

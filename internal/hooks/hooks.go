@@ -292,11 +292,12 @@ func (s *Service) run(ctx context.Context, j job) {
 	}
 	st := effective(meta, cfg.Server.Hooks)
 
-	tree, err := s.treeOf(j)
+	tree, closeRepo, err := s.treeOf(j)
 	if err != nil {
 		s.log.Warn("hook: can't read pushed tree", "repo", j.repo, "ref", j.cmd.Ref, "err", err)
 		return
 	}
+	defer closeRepo()
 	if tree == nil {
 		return // a tag pointing at a blob, or similar
 	}
@@ -423,13 +424,19 @@ func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *scr
 }
 
 // treeOf resolves the job's new sha to a tree, peeling annotated tags.
-// A tag of a blob gives (nil, nil).
-func (s *Service) treeOf(j job) (*object.Tree, error) {
-	r, err := s.opts.Repos.Open(j.repo)
+// A tag of a blob gives a nil tree. The repo is opened with OpenRead (the
+// checkout reads every object of the tree); call closeRepo when done.
+func (s *Service) treeOf(j job) (tree *object.Tree, closeRepo func() error, err error) {
+	r, closeRepo, err := s.opts.Repos.OpenRead(j.repo)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return gitutil.PeelToTree(r.Storer, plumbing.NewHash(j.cmd.New))
+	tree, err = gitutil.PeelToTree(r.Storer, plumbing.NewHash(j.cmd.New))
+	if err != nil {
+		_ = closeRepo()
+		return nil, nil, err
+	}
+	return tree, closeRepo, nil
 }
 
 func (s *Service) skip(j job, path, reason string) {
