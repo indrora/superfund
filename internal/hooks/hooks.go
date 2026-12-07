@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/log/v2"
@@ -370,8 +371,12 @@ func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *scr
 		return // stopping: never start a process (run records why)
 	}
 
+	// The timeout and shutdown both end the hook through cctx: exec calls
+	// cmd.Cancel (set below to kill the whole process tree) once it's done.
+	cctx, cancel := context.WithTimeout(ctx, st.timeout)
+	defer cancel()
 	argv := sc.argv(dir)
-	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = append(baseEnv(dir, sc.ExtraPath),
 		"HOME="+dir,
@@ -399,6 +404,13 @@ func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *scr
 		return
 	}
 	defer pg.close()
+	// Cancel runs on exec's own goroutine, hence the atomic.
+	var timedOut atomic.Bool
+	cmd.Cancel = func() error {
+		timedOut.Store(errors.Is(cctx.Err(), context.DeadlineExceeded))
+		pg.kill()
+		return nil
+	}
 	if err := cmd.Start(); err != nil {
 		res.Error = "start: " + err.Error()
 		return
@@ -409,22 +421,15 @@ func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *scr
 		return
 	}
 
-	waitErr := make(chan error, 1)
-	go func() { waitErr <- cmd.Wait() }()
-	timer := time.NewTimer(st.timeout)
-	defer timer.Stop()
-	var werr error
-	select {
-	case werr = <-waitErr:
-	case <-timer.C:
-		res.TimedOut = true
-		pg.kill()
-		werr = <-waitErr
-	case <-ctx.Done():
-		pg.kill()
-		werr = <-waitErr
+	// If cctx ended while the process was starting, Cancel may have run
+	// before it joined its Job Object (Windows) and killed nothing: kill
+	// again now that it has.
+	if cctx.Err() != nil {
+		_ = cmd.Cancel()
 	}
+	werr := cmd.Wait()
 	res.Output, res.Truncated = out.Result()
+	res.TimedOut = timedOut.Load()
 
 	var exitErr *exec.ExitError
 	switch {
@@ -432,8 +437,9 @@ func (s *Service) execute(ctx context.Context, j job, tree *object.Tree, sc *scr
 		res.Exit = 0
 	case errors.As(werr, &exitErr):
 		res.Exit = exitErr.ExitCode()
-	case errors.Is(werr, exec.ErrWaitDelay):
-		// The hook exited but left something holding its output open.
+	case errors.Is(werr, exec.ErrWaitDelay), cctx.Err() != nil && errors.Is(werr, cctx.Err()):
+		// The hook exited but left something holding its output open, or
+		// it exited cleanly just as it was being killed.
 		res.Exit = cmd.ProcessState.ExitCode()
 	default:
 		res.Error = werr.Error()
