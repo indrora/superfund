@@ -38,9 +38,10 @@ func (w tlog) Write(p []byte) (int, error) {
 }
 
 type fixture struct {
-	srv   *httptest.Server
-	repos *repo.Manager
-	root  string
+	srv    *httptest.Server
+	repos  *repo.Manager
+	root   string
+	search *search.Service
 }
 
 // newFixture starts a web server with two repos: "demo" (public, with a
@@ -119,7 +120,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	hs := httptest.NewServer(s.Handler())
 	t.Cleanup(hs.Close)
-	return &fixture{srv: hs, repos: repos, root: root}
+	return &fixture{srv: hs, repos: repos, root: root, search: searchSvc}
 }
 
 // populate makes two commits in a scratch worktree and fetches them into
@@ -264,16 +265,26 @@ func TestPages(t *testing.T) {
 	})
 
 	t.Run("old revision", func(t *testing.T) {
-		_, body := f.get(t, "/repo/demo/commits")
-		i := strings.Index(body, "/repo/demo/commit/")
-		if i < 0 {
-			t.Fatal("no commit links")
-		}
-		_, body = f.get(t, "/repo/demo/tree?h=main")
+		_, body := f.get(t, "/repo/demo/tree?h=main")
 		expect(t, body, "page.html")
-		// The first commit has no page.html.
-		_, log := f.get(t, "/repo/demo/commits?h=main")
-		expect(t, log, "Initial commit", "Say hi")
+		// The first commit has no page.html: a tree at that commit shows
+		// that commit's files, not main's.
+		r, err := f.repos.Open("demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, _ := r.Head()
+		c, err := r.CommitObject(head.Hash())
+		if err != nil || c.NumParents() != 1 {
+			t.Fatalf("head commit: %v", err)
+		}
+		first := c.ParentHashes[0].String()
+		_, body = f.get(t, "/repo/demo/tree?h="+first)
+		expect(t, body, "main.go")
+		reject(t, body, "page.html")
+		_, log := f.get(t, "/repo/demo/commits?h="+first)
+		expect(t, log, "Initial commit")
+		reject(t, log, "Say hi")
 	})
 
 	t.Run("graph", func(t *testing.T) {
@@ -488,19 +499,30 @@ func TestDownloads(t *testing.T) {
 
 func TestSearchPages(t *testing.T) {
 	f := newFixture(t)
-	// The secret repo gets a file too, so we can check it stays hidden.
+	// The secret repo gets the same files, indexed, so the global search
+	// below would find them if it didn't leave unlisted repos out.
 	populate(t, f.repos.Path("secret"))
-
-	var body string
-	for range 100 { // the searcher loads new shards asynchronously
-		_, body = f.get(t, "/search?q=println")
-		if strings.Contains(body, "main.go") {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+	if err := f.search.IndexRepo(context.Background(), "secret", true); err != nil {
+		t.Fatal(err)
 	}
+	waitFor := func(url, want string) string {
+		t.Helper()
+		var body string
+		for range 100 { // the searcher loads new shards asynchronously
+			if _, body = f.get(t, url); strings.Contains(body, want) {
+				return body
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("%s never showed %q:\n%s", url, want, body)
+		return ""
+	}
+	// Searching the unlisted repo itself works: it is indexed...
+	waitFor("/repo/secret/search?q=println", `href="/repo/secret/blob/main.go`)
+	// ...but a global search leaves it out.
+	body := waitFor("/search?q=println", "main.go")
 	expect(t, body, `href="/repo/demo/blob/main.go?h=main#L3"`, "<mark>println</mark>", "1 file")
-	reject(t, body, "/repo/secret/") // unlisted: not in global search
+	reject(t, body, "/repo/secret/")
 
 	_, body = f.get(t, "/repo/demo/search?q=println")
 	expect(t, body, "<mark>println</mark>", `aria-current="page">Search`)
