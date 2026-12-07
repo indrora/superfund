@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -28,10 +27,11 @@ type searchPage struct {
 
 // ResultURL links a result line to the file at the first ref that has it.
 func (p searchPage) ResultURL(f search.File, line int) string {
-	u := "/repo/" + f.Repo + "/blob/" + escapePath(f.Path)
+	ref := ""
 	if len(f.Branches) > 0 {
-		u += "?h=" + url.QueryEscape(f.Branches[0])
+		ref = f.Branches[0]
 	}
+	u := repoURL(f.Repo, "blob", f.Path, ref)
 	if line > 0 {
 		u += "#L" + strconv.Itoa(line)
 	}
@@ -67,7 +67,7 @@ func (s *Server) repoSearch(c *gin.Context, name string) {
 		return
 	}
 	data := searchPage{repoPage: *page, Query: c.Query("q"), PerRepo: true}
-	data.Title = "Search · " + name + " · " + page.Site
+	data.setTitle("Search")
 	if s.opts.Search == nil {
 		data.Disabled = true
 		s.render(c, http.StatusOK, "search", data)

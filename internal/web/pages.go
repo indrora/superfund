@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"errors"
 	"html/template"
 	"io"
@@ -85,43 +86,49 @@ type repoPage struct {
 
 type crumb struct{ Name, Path string }
 
-// Q is the "?h=..." suffix that keeps links on the current revision.
-func (p repoPage) Q() string {
-	if p.Rev == nil || p.Rev.Query == "" {
-		return ""
+// repoURL is the one builder of links into a repo:
+// /repo/NAME[/view][/path][?h=ref][&params]. Empty parts are left out;
+// params are already encoded ("k=v").
+func repoURL(name, view, fpath, ref string, params ...string) string {
+	u := "/repo/" + name
+	if view != "" {
+		u += "/" + view
 	}
-	return "?h=" + url.QueryEscape(p.Rev.Query)
-}
-
-// URL builds /repo/NAME/<view>/<path> on the current revision.
-func (p repoPage) URL(view, fpath string) string {
-	u := "/repo/" + p.Repo.Name + "/" + view
 	if fpath != "" {
 		u += "/" + escapePath(fpath)
 	}
-	return u + p.Q()
+	if ref != "" {
+		params = append([]string{"h=" + url.QueryEscape(ref)}, params...)
+	}
+	if len(params) > 0 {
+		u += "?" + strings.Join(params, "&")
+	}
+	return u
+}
+
+// ref is the ?h= value that keeps links on the current revision; "" for
+// HEAD (and for an empty repo).
+func (p repoPage) ref() string {
+	if p.Rev == nil {
+		return ""
+	}
+	return p.Rev.Query
+}
+
+// URL builds /repo/NAME/<view>/<path> on the current revision; view ""
+// is the repo's summary.
+func (p repoPage) URL(view, fpath string) string {
+	return repoURL(p.Repo.Name, view, fpath, p.ref())
 }
 
 // With is URL plus one more query parameter (already encoded, "k=v").
 func (p repoPage) With(view, fpath, param string) string {
-	u := p.URL(view, fpath)
-	if strings.Contains(u, "?") {
-		return u + "&" + param
-	}
-	return u + "?" + param
+	return repoURL(p.Repo.Name, view, fpath, p.ref(), param)
 }
 
 // PickURL is the URL for the same view at another ref (the ref picker).
 func (p repoPage) PickURL(ref string) string {
-	view := p.View
-	if view == "" {
-		view = "tree"
-	}
-	u := "/repo/" + p.Repo.Name + "/" + view
-	if p.Path != "" {
-		u += "/" + escapePath(p.Path)
-	}
-	return u + "?h=" + url.QueryEscape(ref)
+	return repoURL(p.Repo.Name, cmp.Or(p.View, "tree"), p.Path, ref)
 }
 
 // errNoRepo means the name isn't a repository (or isn't a valid name).
@@ -208,16 +215,35 @@ func (s *Server) openRepo(c *gin.Context, name, tab string) (*repoPage, *git.Rep
 	return p, r, true
 }
 
-func (p *repoPage) setPath(fpath string) {
-	p.Path = fpath
-	p.Crumbs = nil
-	if fpath == "" {
-		return
+// openPath is openRepo for the views of a path in the tree (tree, blob,
+// commits): it also cleans rawPath and sets View, Path and Crumbs.
+func (s *Server) openPath(c *gin.Context, name, tab, view, rawPath string) (*repoPage, *git.Repository, bool) {
+	p, r, ok := s.openRepo(c, name, tab)
+	if !ok {
+		return nil, nil, false
 	}
+	fpath, valid := cleanPath(rawPath)
+	if !valid {
+		s.notFound(c, "No such path.")
+		return nil, nil, false
+	}
+	p.View, p.Path = view, fpath
 	acc := ""
 	for part := range strings.SplitSeq(fpath, "/") {
+		if part == "" {
+			break // the root: no crumbs
+		}
 		acc = path.Join(acc, part)
 		p.Crumbs = append(p.Crumbs, crumb{Name: part, Path: acc})
+	}
+	return p, r, true
+}
+
+// setTitle titles the page "what · repo · site"; what "" leaves the
+// default, "repo · site".
+func (p *repoPage) setTitle(what string) {
+	if what != "" {
+		p.Title = what + " · " + p.Repo.Name + " · " + p.Site
 	}
 }
 
@@ -241,27 +267,17 @@ func (s *Server) tree(c *gin.Context, name, p string) {
 }
 
 func (s *Server) treeView(c *gin.Context, name, rawPath string, summary bool) {
-	page, r, ok := s.openRepo(c, name, "code")
+	page, r, ok := s.openPath(c, name, "code", "tree", rawPath)
 	if !ok {
 		return
 	}
-	fpath, valid := cleanPath(rawPath)
-	if !valid {
-		s.notFound(c, "No such path.")
-		return
+	fpath := page.Path
+	if summary && page.Repo.Description != "" {
+		page.Title = name + ": " + page.Repo.Description + " · " + page.Site
+	} else if !summary {
+		page.setTitle(fpath)
 	}
-	page.View = "tree"
-	page.setPath(fpath)
 	data := treePage{repoPage: *page}
-	if summary {
-		data.Title = name
-		if page.Repo.Description != "" {
-			data.Title += ": " + page.Repo.Description
-		}
-		data.Title += " · " + page.Site
-	} else {
-		data.Title = fpath + " · " + name + " · " + page.Site
-	}
 	if page.Rev == nil {
 		s.render(c, http.StatusOK, "empty", data)
 		return
@@ -378,17 +394,16 @@ var imageTypes = map[string]string{
 }
 
 func (s *Server) blob(c *gin.Context, name, rawPath string) {
-	page, _, ok := s.openRepo(c, name, "code")
+	page, _, ok := s.openPath(c, name, "code", "blob", rawPath)
 	if !ok {
 		return
 	}
-	fpath, valid := cleanPath(rawPath)
-	if !valid || page.Rev == nil {
+	fpath := page.Path
+	if page.Rev == nil {
 		s.notFound(c, "No such file.")
 		return
 	}
-	page.View = "blob"
-	page.setPath(fpath)
+	page.setTitle(fpath)
 	commit := page.Rev.Commit
 	if isDir(commit, fpath) {
 		c.Redirect(http.StatusFound, page.URL("tree", fpath))
@@ -403,7 +418,6 @@ func (s *Server) blob(c *gin.Context, name, rawPath string) {
 		return
 	}
 	data := blobPage{repoPage: *page, Name: path.Base(fpath), Size: size}
-	data.Title = fpath + " · " + name + " · " + page.Site
 	_, data.Image = imageTypes[strings.ToLower(path.Ext(fpath))]
 	switch {
 	case data.Image:
@@ -412,10 +426,7 @@ func (s *Server) blob(c *gin.Context, name, rawPath string) {
 	case render.IsBinary(content):
 		data.Binary = true
 	default:
-		data.Lines = strings.Count(string(content), "\n")
-		if len(content) > 0 && content[len(content)-1] != '\n' {
-			data.Lines++
-		}
+		data.Lines = render.CountLines(content)
 		data.Language = render.Language(fpath, content)
 		data.Markdown = render.IsMarkdown(fpath)
 		data.Plain = c.Query("plain") == "1"
@@ -423,7 +434,11 @@ func (s *Server) blob(c *gin.Context, name, rawPath string) {
 			data.Rendered = render.Markdown(content, dirOf(fpath), data.linkResolver())
 		} else {
 			code, err := render.Highlight(fpath, content)
-			if err != nil {
+			if errors.Is(err, render.ErrTooLong) {
+				// Small in bytes but too many lines: one table row each
+				// would make a huge page. Point at raw, as for big files.
+				data.TooBig = true
+			} else if err != nil {
 				s.serverError(c, err)
 				return
 			}
@@ -502,10 +517,9 @@ func (s *Server) raw(c *gin.Context, name, rawPath string) {
 
 type commitsPage struct {
 	repoPage
-	Commits []*object.Commit // plain list (history of a path)
-	Sigs    map[plumbing.Hash]*sigs.Info
-	Graph   []graphRow // graph view (whole history)
-	All     bool       // graph of every branch and tag
+	Rows    []graphRow
+	Graph   bool // whole history: rows carry the graph; a path's history is a plain list
+	All     bool // graph of every branch and tag
 	Page    int
 	More    bool
 	Partial bool // path history: the search stopped before the root
@@ -519,37 +533,24 @@ func (p commitsPage) PageURL(n int) string { return p.listURL(p.All, n) }
 func (p commitsPage) AllURL() string { return p.listURL(!p.All, 1) }
 
 func (p commitsPage) listURL(all bool, n int) string {
-	u := p.URL("commits", p.Path)
-	add := func(param string) {
-		if strings.Contains(u, "?") {
-			u += "&" + param
-		} else {
-			u += "?" + param
-		}
-	}
+	var params []string
 	if all {
-		add("all=1")
+		params = append(params, "all=1")
 	}
 	if n > 1 {
-		add("page=" + strconv.Itoa(n))
+		params = append(params, "page="+strconv.Itoa(n))
 	}
-	return u
+	return repoURL(p.Repo.Name, "commits", p.Path, p.ref(), params...)
 }
 
 func (s *Server) commits(c *gin.Context, name, rawPath string) {
-	page, r, ok := s.openRepo(c, name, "commits")
+	page, r, ok := s.openPath(c, name, "commits", "commits", rawPath)
 	if !ok {
 		return
 	}
-	fpath, valid := cleanPath(rawPath)
-	if !valid {
-		s.notFound(c, "No such path.")
-		return
-	}
-	page.View = "commits"
-	page.setPath(fpath)
+	fpath := page.Path
+	page.setTitle("Commits")
 	data := commitsPage{repoPage: *page, Page: 1}
-	data.Title = "Commits · " + name + " · " + page.Site
 	if page.Rev == nil {
 		s.render(c, http.StatusOK, "empty", treePage{repoPage: *page})
 		return
@@ -562,42 +563,36 @@ func (s *Server) commits(c *gin.Context, name, rawPath string) {
 		s.notFound(c, "That page is too far back; browse from an older commit instead.")
 		return
 	}
+	var err error
 	if fpath != "" {
 		// History of a path: parentage is simplified away, so no graph.
-		cs, more, partial, err := pathPage(c.Request.Context(), r, page.Rev.Commit, fpath, skip, commitsPerPage)
-		if err != nil {
+		var cs []*object.Commit
+		cs, data.More, data.Partial, err = pathPage(c.Request.Context(), r, page.Rev.Commit, fpath, skip, commitsPerPage)
+		for _, c := range cs {
+			data.Rows = append(data.Rows, graphRow{Commit: c})
+		}
+	} else {
+		var branches, tags []refInfo
+		if branches, tags, err = listRefs(r); err != nil {
 			s.serverError(c, err)
 			return
 		}
-		data.Commits, data.More, data.Partial = cs, more, partial
-		data.Sigs = map[plumbing.Hash]*sigs.Info{}
-		for _, c := range cs {
-			data.Sigs[c.Hash] = sigs.Commit(c, s.opts.TrustedKey)
+		data.All = c.Query("all") == "1"
+		tips := []plumbing.Hash{page.Rev.Commit.Hash}
+		if data.All {
+			if all := tipsOf(branches, tags); len(all) > 0 {
+				tips = all
+			}
 		}
-		s.render(c, http.StatusOK, "commits", data)
-		return
+		data.Graph, data.RowH = true, graphRowH
+		data.Rows, data.More, err = graphPage(c.Request.Context(), r, tips, skip, commitsPerPage, refLabels(branches, tags))
 	}
-
-	branches, tags, err := listRefs(r)
 	if err != nil {
 		s.serverError(c, err)
 		return
 	}
-	data.All = c.Query("all") == "1"
-	tips := []plumbing.Hash{page.Rev.Commit.Hash}
-	if data.All {
-		if all := tipsOf(branches, tags); len(all) > 0 {
-			tips = all
-		}
-	}
-	data.RowH = graphRowH
-	data.Graph, data.More, err = graphPage(c.Request.Context(), r, tips, skip, commitsPerPage, refLabels(branches, tags))
-	if err != nil {
-		s.serverError(c, err)
-		return
-	}
-	for i := range data.Graph {
-		data.Graph[i].Sig = sigs.Commit(data.Graph[i].Commit, s.opts.TrustedKey)
+	for i := range data.Rows {
+		data.Rows[i].Sig = sigs.Commit(data.Rows[i].Commit, s.opts.TrustedKey)
 	}
 	s.render(c, http.StatusOK, "commits", data)
 }
@@ -626,14 +621,14 @@ func (s *Server) commit(c *gin.Context, name, sha string) {
 	}
 	commit := rv.Commit
 	if len(sha) < 40 {
-		c.Redirect(http.StatusFound, "/repo/"+name+"/commit/"+commit.Hash.String())
+		c.Redirect(http.StatusFound, repoURL(name, "commit", commit.Hash.String(), ""))
 		return
 	}
 	// Browse links from a commit page stay on that commit.
 	page.Rev = rv
 	data := commitView{repoPage: *page, Commit: commit, Subject: subject(commit.Message), Body: body(commit.Message),
 		Sig: sigs.Commit(commit, s.opts.TrustedKey)}
-	data.Title = data.Subject + " · " + name + " · " + page.Site
+	data.setTitle(data.Subject)
 	for _, p := range commit.ParentHashes {
 		data.Parents = append(data.Parents, p.String())
 	}
@@ -678,7 +673,7 @@ func (s *Server) refs(c *gin.Context, name string) {
 		return
 	}
 	data := *page
-	data.Title = "Branches and tags · " + name + " · " + page.Site
+	data.setTitle("Branches and tags")
 	if page.Rev != nil {
 		b, t, err := listRefs(r)
 		if err != nil {
@@ -725,7 +720,7 @@ func (s *Server) repoLog(c *gin.Context, name string) {
 		return
 	}
 	data := logPage{repoPage: *page, Rows: s.eventRows(evs, false), Next: next}
-	data.Title = "Log · " + name + " · " + page.Site
+	data.setTitle("Log")
 	s.render(c, http.StatusOK, "log", data)
 }
 

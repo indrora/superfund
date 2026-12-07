@@ -3,6 +3,7 @@ package web
 import (
 	"archive/zip"
 	"context"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,8 @@ import (
 	"charm.land/log/v2"
 	"github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/indrora/superfund/internal/archive"
 	"github.com/indrora/superfund/internal/config"
@@ -46,8 +49,8 @@ type fixture struct {
 
 // newFixture starts a web server with two repos: "demo" (public, with a
 // README, Go file, nested dir, HTML file and two commits) and "secret"
-// (unlisted, empty).
-func newFixture(t *testing.T) *fixture {
+// (unlisted, empty). tweaks adjust the config before the server starts.
+func newFixture(t *testing.T, tweaks ...func(*config.Config)) *fixture {
 	t.Helper()
 	logger := log.New(tlog{t})
 	root := t.TempDir()
@@ -65,6 +68,9 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(bus.Close)
 	cfg := config.Default()
 	cfg.Server.Name = "Test Superfund"
+	for _, tweak := range tweaks {
+		tweak(cfg)
+	}
 
 	if _, err := repos.Create("demo", repo.CreateOptions{Description: "a demo repo"}); err != nil {
 		t.Fatal(err)
@@ -323,7 +329,7 @@ func TestPages(t *testing.T) {
 		_, body = f.get(t, "/repo/demo/log")
 		expect(t, body, "push", "alice", "192.0.2.7")
 		_, body = f.get(t, "/log")
-		expect(t, body, "demo", "alice")
+		expect(t, body, "demo", "alice", "192.0.2.7")
 	})
 
 	t.Run("not found", func(t *testing.T) {
@@ -535,4 +541,130 @@ func TestSearchPages(t *testing.T) {
 
 	_, body = f.get(t, "/search")
 	expect(t, body, "query syntax")
+}
+
+// commitFile stores a commit whose tree holds just one file, straight into
+// r's object store, and returns its hash. parent may be nil.
+func commitFile(t *testing.T, r *git.Repository, parent *plumbing.Hash, name, content, msg string) plumbing.Hash {
+	t.Helper()
+	store := func(o interface {
+		Encode(plumbing.EncodedObject) error
+	}) plumbing.Hash {
+		obj := r.Storer.NewEncodedObject()
+		if err := o.Encode(obj); err != nil {
+			t.Fatal(err)
+		}
+		h, err := r.Storer.SetEncodedObject(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	blob := r.Storer.NewEncodedObject()
+	blob.SetType(plumbing.BlobObject)
+	if w, err := blob.Writer(); err != nil {
+		t.Fatal(err)
+	} else {
+		_, _ = io.WriteString(w, content)
+		_ = w.Close()
+	}
+	blobHash, err := r.Storer.SetEncodedObject(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := store(&object.Tree{Entries: []object.TreeEntry{{Name: name, Mode: filemode.Regular, Hash: blobHash}}})
+	sig := object.Signature{Name: "Alice", Email: "alice@example.com", When: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)}
+	c := &object.Commit{Author: sig, Committer: sig, Message: msg, TreeHash: tree}
+	if parent != nil {
+		c.ParentHashes = []plumbing.Hash{*parent}
+	}
+	return store(c)
+}
+
+// TestBlobLineLimit: a file small in bytes but of very many lines would
+// make one table row per line; it gets the "view raw" note instead.
+func TestBlobLineLimit(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.repos.Create("long", repo.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.repos.Open("long")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1 MB of newlines: under every byte limit, a million lines.
+	head := commitFile(t, r, nil, "empty.txt", strings.Repeat("\n", 1<<20), "lines")
+	if err := r.Storer.SetReference(plumbing.NewHashReference("refs/heads/main", head)); err != nil {
+		t.Fatal(err)
+	}
+	res, body := f.get(t, "/repo/long/blob/empty.txt")
+	if res.StatusCode != 200 {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	if len(body) > 64<<10 {
+		t.Errorf("page is %d bytes", len(body))
+	}
+	expect(t, body, "too long to show", `href="/repo/long/raw/empty.txt"`)
+}
+
+// TestTagLinksAreUnambiguous: with a branch and a tag both named v1, every
+// link to the tag must show the tag, not the branch that wins on a bare
+// "?h=v1".
+func TestTagLinksAreUnambiguous(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.repos.Create("twins", repo.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.repos.Open("twins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onBranch := commitFile(t, r, nil, "branch.txt", "b\n", "On the branch")
+	onTag := commitFile(t, r, nil, "tag.txt", "t\n", "On the tag")
+	for name, h := range map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/heads/main": onBranch, "refs/heads/v1": onBranch, "refs/tags/v1": onTag,
+	} {
+		if err := r.Storer.SetReference(plumbing.NewHashReference(name, h)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// hrefAfter is the first link after marker, as a browser would follow it.
+	hrefAfter := func(body, marker, prefix string) string {
+		t.Helper()
+		i := strings.Index(body, marker)
+		if i < 0 {
+			t.Fatalf("no %q in page", marker)
+		}
+		j := strings.Index(body[i:], `href="`+prefix)
+		if j < 0 {
+			t.Fatalf("no link to %s after %q", prefix, marker)
+		}
+		rest := body[i+j+len(`href="`):]
+		return html.UnescapeString(rest[:strings.IndexByte(rest, '"')])
+	}
+
+	_, refs := f.get(t, "/repo/twins/refs")
+	_, summary := f.get(t, "/repo/twins")
+	_, graph := f.get(t, "/repo/twins/commits?all=1")
+	for where, link := range map[string]string{
+		"refs page":   hrefAfter(refs, `<h2 class="section">Tags`, "/repo/twins/tree"),
+		"ref picker":  hrefAfter(summary, "<h4>Tags</h4>", "/repo/twins/tree"),
+		"graph label": hrefAfter(graph, `class="reflabel tag"`, "/repo/twins/commits"),
+	} {
+		_, body := f.get(t, link)
+		if !strings.Contains(body, "On the tag") || strings.Contains(body, "On the branch") {
+			t.Errorf("%s: %s shows the branch, not the tag", where, link)
+		}
+	}
+}
+
+// TestLogHidesRemoteAddr: with web_show_remote_addr off, the logs still
+// show who pushed but not from where.
+func TestLogHidesRemoteAddr(t *testing.T) {
+	f := newFixture(t, func(c *config.Config) { c.Log.WebShowRemoteAddr = false })
+	for _, p := range []string{"/repo/demo/log", "/log"} {
+		_, body := f.get(t, p)
+		expect(t, body, "alice")
+		reject(t, body, "192.0.2.7")
+	}
 }

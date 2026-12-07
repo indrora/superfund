@@ -6,40 +6,23 @@
   {{else}}<a class="button small" href="{{.AllURL}}" title="{{if .All}}Show only the selected ref's history{{else}}Show every branch and tag in one graph{{end}}">{{if .All}}Selected ref only{{else}}All branches{{end}}</a>{{end}}
 </div>
 <div class="box">
-{{if .Graph}}
-<table class="list commits graph">
+<table class="list commits{{if .Graph}} graph{{end}}">
   <tbody>
-  {{range .Graph}}
+  {{range .Rows}}
   <tr>
-    <td class="graph"><svg width="{{.Width}}" height="{{$.RowH}}" viewBox="0 0 {{.Width}} {{$.RowH}}" aria-hidden="true" focusable="false">{{range .Lines}}<path class="{{.Class}}" d="{{.D}}"/>{{end}}<circle class="{{.Class}}{{if .Merge}} merge{{end}}" cx="{{.NodeX}}" cy="{{.NodeY}}" r="{{.NodeR}}"/></svg></td>
-    <td class="msg">{{range .Refs}}<a class="reflabel {{.Kind}}" href="/repo/{{$.Repo.Name}}/commits?h={{.Name}}">{{.Name}}</a>{{end}}<a href="/repo/{{$.Repo.Name}}/commit/{{.Commit.Hash}}">{{subject .Commit.Message}}</a></td>
+    {{if $.Graph}}<td class="graph"><svg width="{{.Width}}" height="{{$.RowH}}" viewBox="0 0 {{.Width}} {{$.RowH}}" aria-hidden="true" focusable="false">{{range .Lines}}<path class="{{.Class}}" d="{{.D}}"/>{{end}}<circle class="{{.Class}}{{if .Merge}} merge{{end}}" cx="{{.NodeX}}" cy="{{.NodeY}}" r="{{.NodeR}}"/></svg></td>{{end}}
+    <td class="msg">{{range .Refs}}<a class="reflabel {{.Kind}}" href="/repo/{{$.Repo.Name}}/commits?h={{.Query}}">{{.Name}}</a>{{end}}<a href="/repo/{{$.Repo.Name}}/commit/{{.Commit.Hash}}">{{subject .Commit.Message}}</a></td>
     <td class="right sigcell">{{template "sigbadge" .Sig}}</td>
     <td class="who muted" title="{{.Commit.Author.Email}}">{{.Commit.Author.Name}}</td>
     <td class="right muted when">{{template "time" .Commit.Author.When}}</td>
     <td class="right"><a class="hash" href="/repo/{{$.Repo.Name}}/commit/{{.Commit.Hash}}">{{short .Commit.Hash.String}}</a></td>
     <td class="right"><a class="button small" title="Browse the tree at this commit" href="/repo/{{$.Repo.Name}}/tree?h={{.Commit.Hash}}">Browse</a></td>
   </tr>
-  {{end}}
-  </tbody>
-</table>
-{{else}}
-<table class="list commits">
-  <tbody>
-  {{range .Commits}}
-  <tr>
-    <td class="msg"><a href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{subject .Message}}</a></td>
-    <td class="right sigcell">{{template "sigbadge" (index $.Sigs .Hash)}}</td>
-    <td class="who muted" title="{{.Author.Email}}">{{.Author.Name}}</td>
-    <td class="right muted when">{{template "time" .Author.When}}</td>
-    <td class="right"><a class="hash" href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{short .Hash.String}}</a></td>
-    <td class="right"><a class="button small" title="Browse the tree at this commit" href="/repo/{{$.Repo.Name}}/tree?h={{.Hash}}">Browse</a></td>
-  </tr>
   {{else}}
   <tr><td class="blank">No commits.</td></tr>
   {{end}}
   </tbody>
 </table>
-{{end}}
 </div>
 {{if .Partial}}<p class="muted">The history search stopped early; older commits may touch this path too.</p>{{end}}
 <nav class="pager">

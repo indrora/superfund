@@ -21,7 +21,7 @@
   {{if .Image}}
     <div class="image"><img src="{{.URL "raw" .Path}}" alt="{{.Name}}"></div>
   {{else if .TooBig}}
-    <p class="blank">This file is too big to show. <a href="{{.URL "raw" .Path}}">View it raw</a>.</p>
+    <p class="blank">This file is too {{if .Lines}}long{{else}}big{{end}} to show. <a href="{{.URL "raw" .Path}}">View it raw</a>.</p>
   {{else if .Binary}}
     <p class="blank">Binary file not shown. <a href="{{.URL "raw" .Path}}">Download it</a>.</p>
   {{else if .Rendered}}

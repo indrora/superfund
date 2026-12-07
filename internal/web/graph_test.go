@@ -207,9 +207,9 @@ func TestGraphRandomDAG(t *testing.T) {
 }
 
 func TestRefLabels(t *testing.T) {
-	m := refLabels([]refInfo{{Name: "main", Hash: "aa", Head: true}, {Name: "dev", Hash: "bb"}},
-		[]refInfo{{Name: "v1", Hash: "aa"}})
-	if got := fmt.Sprint(m["aa"]); got != "[{main head} {v1 tag}]" {
+	m := refLabels([]refInfo{{Name: "main", Query: "main", Hash: "aa", Head: true}, {Name: "dev", Hash: "bb"}},
+		[]refInfo{{Name: "v1", Query: "refs/tags/v1", Hash: "aa"}})
+	if got := fmt.Sprint(m["aa"]); got != "[{main head main} {v1 tag refs/tags/v1}]" {
 		t.Errorf("aa = %s", got)
 	}
 	if got := tipsOf([]refInfo{{Hash: "aa"}}, []refInfo{{Hash: "aa"}, {Hash: "bb"}}); len(got) != 2 {

@@ -6,7 +6,7 @@
   <tbody>
   {{range .Branches}}
   <tr>
-    <td class="name"><a href="/repo/{{$.Repo.Name}}/tree?h={{query .Name}}">{{.Name}}</a>{{if .Head}} <span class="badge">default</span>{{end}}</td>
+    <td class="name"><a href="/repo/{{$.Repo.Name}}/tree?h={{.Query}}">{{.Name}}</a>{{if .Head}} <span class="badge">default</span>{{end}}</td>
     <td class="msg"><a href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{.Subject}}</a></td>
     <td class="right muted when">{{template "time" .When}}</td>
   </tr>
@@ -20,7 +20,7 @@
   <tbody>
   {{range .Tags}}
   <tr>
-    <td class="name"><a href="/repo/{{$.Repo.Name}}/tree?h={{query .Name}}">{{.Name}}</a></td>
+    <td class="name"><a href="/repo/{{$.Repo.Name}}/tree?h={{.Query}}">{{.Name}}</a></td>
     <td class="msg"><a href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{.Subject}}</a></td>
     <td class="right muted when">{{template "time" .When}}</td>
     <td class="right dl"><a href="{{$.TagSnapshotURL .Name "zip"}}">zip</a> <a href="{{$.TagSnapshotURL .Name "tar.gz"}}">tar.gz</a></td>

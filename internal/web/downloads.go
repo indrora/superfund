@@ -33,21 +33,21 @@ func (p repoPage) SnapshotURL(ext string) string {
 	if p.Rev == nil {
 		return ""
 	}
-	label := fileLabel(p.Rev.Name)
-	if label == "" {
-		label = p.Rev.Commit.Hash.String()[:10]
+	return repoURL(p.Repo.Name, "snapshot", p.Repo.Name+"-"+snapshotLabel(p.Rev)+"."+ext, p.ref())
+}
+
+// snapshotLabel names rv in a download's file name: its branch or tag name
+// made file-safe, or failing that its short hash.
+func snapshotLabel(rv *rev) string {
+	if l := fileLabel(rv.Name); l != "" {
+		return l
 	}
-	u := "/repo/" + p.Repo.Name + "/snapshot/" + url.PathEscape(p.Repo.Name+"-"+label+"."+ext)
-	if p.Rev.Query != "" {
-		u += "?h=" + url.QueryEscape(p.Rev.Query)
-	}
-	return u
+	return shortHash(rv.Commit.Hash.String())
 }
 
 // TagSnapshotURL links to a snapshot of a tag (refs page).
 func (p repoPage) TagSnapshotURL(tag, ext string) string {
-	return "/repo/" + p.Repo.Name + "/snapshot/" + url.PathEscape(p.Repo.Name+"-"+fileLabel(tag)+"."+ext) +
-		"?h=" + url.QueryEscape("refs/tags/"+tag)
+	return repoURL(p.Repo.Name, "snapshot", p.Repo.Name+"-"+fileLabel(tag)+"."+ext, "refs/tags/"+tag)
 }
 
 // BundleURL links to a bundle of all branches and tags.
@@ -131,11 +131,9 @@ func (s *Server) snapshot(c *gin.Context, name, file string) {
 		return
 	}
 	sha := rv.Commit.Hash.String()
-	label := fileLabel(rv.Name)
-	if label == "" {
-		label = sha[:10]
-	}
-	downloadHeaders(c, format.ContentType(), name+"-"+label+"."+string(format), len(h) == 40 && h == sha)
+	downloadHeaders(c, format.ContentType(), name+"-"+snapshotLabel(rv)+"."+string(format), len(h) == 40 && h == sha)
+	// The archive's top directory keeps its 7-digit abbreviation, not
+	// shortHash, so snapshot contents stay what they always were.
 	prefix := name + "-" + sha[:7]
 	s.serveCached(c, name, sha+"."+string(format), func(w io.Writer) error {
 		return archive.WriteSnapshot(c.Request.Context(), w, format, rv.Commit, prefix)
