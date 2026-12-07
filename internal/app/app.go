@@ -24,6 +24,7 @@ import (
 	"github.com/indrora/superfund/internal/githost"
 	"github.com/indrora/superfund/internal/keys"
 	"github.com/indrora/superfund/internal/repo"
+	"github.com/indrora/superfund/internal/search"
 	"github.com/indrora/superfund/internal/sshd"
 	"github.com/indrora/superfund/internal/store"
 	"github.com/indrora/superfund/internal/web"
@@ -49,6 +50,7 @@ type App struct {
 	Git    *githost.Service
 	SSH    *sshd.Server
 	Web    *web.Server
+	Search *search.Service
 	Functl *functl.Functl
 
 	started time.Time
@@ -107,6 +109,17 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 	}
 
 	a.Git = &githost.Service{Repos: a.Repos, Bus: a.Bus, Log: logger.WithPrefix("git")}
+	a.Search, err = search.New(search.Options{
+		Dir:    filepath.Join(cfg.Repos.Root, "index"),
+		Repos:  a.Repos,
+		Store:  a.Store,
+		Bus:    a.Bus,
+		Config: a.Config,
+		Log:    logger.WithPrefix("search"),
+	})
+	if err != nil {
+		return nil, err
+	}
 	a.Functl = functl.New(functl.Backend{
 		Repos:   a.Repos,
 		Keys:    a.Keys,
@@ -118,6 +131,7 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 		Reload:  a.Reload,
 		Started: a.started,
 		Log:     logger.WithPrefix("functl"),
+		Search:  a.Search,
 	})
 	a.SSH, err = sshd.New(sshd.Options{
 		Git:    a.Git,
@@ -141,6 +155,7 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 		Events:   a.Events,
 		Store:    a.Store,
 		Archives: archives,
+		Search:   a.Search,
 		Config:   a.Config,
 		Log:      logger.WithPrefix("web"),
 	})
@@ -232,6 +247,7 @@ func (a *App) Run(ctx context.Context) error {
 		a.Log.Warn("cannot watch keyfile; edits need a reload to take effect", "err", err)
 	}
 	a.goLoop(func() { a.Store.RunGC(ctx, gcInterval) })
+	a.goLoop(func() { a.Search.Run(ctx) })
 	a.goLoop(func() { a.purgeLoop(ctx) })
 
 	<-ctx.Done()

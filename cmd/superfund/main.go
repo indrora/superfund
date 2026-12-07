@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -40,6 +41,11 @@ func run() error {
 		return err
 	}
 	log.SetDefault(logger)
+	// zoekt logs through log/slog, chattily (a line per shard). Route it
+	// through our logger, warnings and up only.
+	zl := logger.WithPrefix("zoekt")
+	zl.SetLevel(max(log.WarnLevel, logger.GetLevel()))
+	slog.SetDefault(slog.New(zl))
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
