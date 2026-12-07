@@ -653,6 +653,32 @@ Gin's router may not accept `:name` and `:name.git` / `:name.bundle` as siblings
 - **Remote address:** taken from `X-Forwarded-For` only when the peer is in
   `trusted_proxies`.
 
+### 14.2.1 As implemented in M3
+
+- **Routing:** gin can't put `:name` and `:name.git` side by side, so `/repo/*rest` goes to a
+  hand-written dispatcher (`internal/web/server.go`). Git endpoints work with or without
+  `.git`; a browser opening the clone URL is redirected to the summary.
+- **Route changes from §14.1:** the per-repo event log is `/repo/:name/log`; path history
+  is `/repo/:name/commits/*path` (not `?path=`). `?id=` is accepted as a synonym for `?h=`.
+  Blame, search, snapshots, bundles and Atom feeds are not in M3.
+- **Look:** vendored Open Props (MIT) plus one stylesheet, light only. The only script is
+  `static/app.js`: two vanilla web components, `<sf-time>` (relative times) and
+  `<sf-copy>` (copy button on clone URLs). Without JS the page shows absolute UTC times
+  and select-on-focus inputs. The ref picker and clone menu are `<details>`, no JS.
+- **Tree pages** show the last commit touching each entry, from a first-parent walk
+  bounded at 2000 commits, cached in Badger under `cache/c/<repo>/lastchange/<commit>/<dir>`
+  (immutable, so never invalidated; dropped with the repo's cache). Incomplete walks
+  aren't cached.
+- **Raw:** text is `text/plain; charset=utf-8`, PNG/JPEG/GIF/WebP/ICO/BMP get their image
+  type, anything else is an `application/octet-stream` attachment. SVG is deliberately
+  not served as an image. Raw responses carry `CSP: sandbox; default-src 'none'`.
+- **Limits:** blobs over 4 MiB are not shown inline; commit pages go 50 per page, at most
+  50 000 deep; page rendering has a 30 s deadline (clones don't).
+- **Smart HTTP:** request bodies are capped at 16 MiB (after gzip), dumb-HTTP paths and
+  requests without `?service=` get a 403 asking for a newer git.
+- **TLS:** `tls_cert`/`tls_key` or `autocert_domains` (TLS-ALPN-01 on the same port, cache
+  in `<root>/autocert`); otherwise plain HTTP, normally behind a reverse proxy.
+
 ### 14.3 Archives and bundles
 
 - Snapshots: zip and tar.gz built by walking the go-git tree at the resolved commit. Paths
