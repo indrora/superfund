@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,20 +14,13 @@ import (
 // or the new contents, never a torn write.
 //
 // The data goes to a temp file in the same directory, is fsynced, and then
-// renamed over path. If backup is true and path already exists, its previous
-// contents are copied to path+".bak" first. os.Rename replaces the destination
-// on Windows as well as on Unix.
-func WriteFileAtomic(path string, data []byte, perm os.FileMode, backup bool) (err error) {
+// renamed over path. os.Rename replaces the destination on Windows as well as
+// on Unix.
+func WriteFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
 	if path == "" {
 		return errors.New("fsutil: empty path")
 	}
 	dir := filepath.Dir(path)
-
-	if backup {
-		if err := copyFile(path, path+".bak", perm); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("fsutil: backup %s: %w", path, err)
-		}
-	}
 
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
@@ -101,11 +93,11 @@ func EditFile(path string, perm os.FileMode, edit func(old []byte) ([]byte, erro
 		return fmt.Errorf("%s: %w", path, ErrChanged)
 	}
 	if old != nil {
-		if err := WriteFileAtomic(path+".bak", old, perm, false); err != nil {
+		if err := WriteFileAtomic(path+".bak", old, perm); err != nil {
 			return fmt.Errorf("fsutil: backup %s: %w", path, err)
 		}
 	}
-	return WriteFileAtomic(path, data, perm, false)
+	return WriteFileAtomic(path, data, perm)
 }
 
 // readOrNil reads path, returning nil (and no error) if it doesn't exist and
@@ -119,29 +111,6 @@ func readOrNil(path string) ([]byte, error) {
 		b = []byte{}
 	}
 	return b, err
-}
-
-// copyFile copies src to dst (overwriting dst). It returns an error wrapping
-// os.ErrNotExist if src does not exist.
-func copyFile(src, dst string, perm os.FileMode) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
 }
 
 // syncDir fsyncs a directory so a rename is durable. Windows can't open a
