@@ -5,6 +5,8 @@ package store
 // except that "foo" is a byte prefix of "foobar", which is why every prefix
 // helper below ends in "/".
 
+import "strconv"
+
 var (
 	KeySchemaVersion = []byte("schema/version")
 
@@ -65,4 +67,20 @@ func KeyIndexState(name string) []byte { return join("index", name, "state") }
 // repo's cache.
 func KeyLastChange(name, commit, dir string) []byte {
 	return join("cache", "c", name, "lastchange", commit, dir)
+}
+
+// PrefixGraphMeta is cache/c/<name>/graphmeta/: one entry per cached
+// commit-graph view of the repo (internal/web), so a push can find the
+// views it affects without reading their rows.
+func PrefixGraphMeta(name string) []byte { return join("cache", "c", name, "graphmeta", "") }
+
+// KeyGraphMeta is cache/c/<name>/graphmeta/<view>. <view> is an opaque ID
+// the caller derives from the view (it must not contain "/").
+func KeyGraphMeta(name, view string) []byte { return join("cache", "c", name, "graphmeta", view) }
+
+// KeyGraphChunk is cache/c/<name>/graph/<view>/<gen>/<chunk>: one chunk of
+// a commit-graph view's rows. A rebuild writes a new <gen> before pointing
+// the meta entry at it, so readers never mix two builds.
+func KeyGraphChunk(name, view, gen string, chunk int) []byte {
+	return join("cache", "c", name, "graph", view, gen, strconv.Itoa(chunk))
 }
