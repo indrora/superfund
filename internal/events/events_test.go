@@ -123,7 +123,7 @@ func TestSummary(t *testing.T) {
 			{Ref: "refs/heads/main", New: a, Kind: KindCreate},
 			{Ref: "refs/tags/v1", Old: a, New: b, Kind: KindForce},
 			{Ref: "refs/heads/old", Old: b, Kind: KindDelete},
-		}}), "new repository; main created at aaaaaaa; v1 force aaaaaaa..bbbbbbb; old deleted (was bbbbbbb)"},
+		}}), "new repository; main created at aaaaaaaaaa; v1 force aaaaaaaaaa..bbbbbbbbbb; old deleted (was bbbbbbbbbb)"},
 		{mustNew(t, TypeKeyAdd, "", KeyData{Fingerprint: "SHA256:x", Comment: "bob"}), "SHA256:x (bob)"},
 		{mustNew(t, TypeRepoRename, "r", ChangeData{Before: "a", After: "b"}), "a → b"},
 		{mustNew(t, TypeRepoSet, "r", ChangeData{Field: "description", After: "hi"}), "description: hi"},

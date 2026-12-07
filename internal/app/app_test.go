@@ -101,6 +101,35 @@ func TestNewReloadClose(t *testing.T) {
 	_ = a2.Close()
 }
 
+// A reload keeps the running values of settings read only at startup, so
+// what Config (and functl status) reports is what is in effect, and still
+// applies the settings that reload hot.
+func TestReloadKeepsStartupOnlySettings(t *testing.T) {
+	dir := t.TempDir()
+	p := writeConfig(t, dir, "")
+	cfg, err := config.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(cfg, log.New(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	writeConfig(t, dir, "[search]\nworkers = 4\ndebounce = \"1s\"\n")
+	if err := a.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	got := a.Config().Search
+	if got.Workers != cfg.Search.Workers {
+		t.Errorf("search.workers = %d after reload, want the running %d", got.Workers, cfg.Search.Workers)
+	}
+	if got.Debounce.D() != time.Second {
+		t.Errorf("search.debounce = %s after reload, want 1s", got.Debounce)
+	}
+}
+
 // freePort finds a port nothing is listening on. Racy in principle, but
 // config rejects port 0, and nothing else here grabs ports.
 func freePort(t *testing.T) int {

@@ -193,9 +193,9 @@ func (s *syncer) freeName(base string, h plumbing.Hash) string {
 		}
 		switch i {
 		case 1:
-			try = base + "-" + h.String()[:7]
+			try = base + "-" + sha7(h)
 		default:
-			try = fmt.Sprintf("%s-%s-%d", base, h.String()[:7], i)
+			try = fmt.Sprintf("%s-%s-%d", base, sha7(h), i)
 		}
 	}
 }
@@ -254,7 +254,7 @@ func (s *syncer) takeOver(name string) error {
 		return nil
 	}
 	if h, ok := s.get(name); ok {
-		if _, err := s.preserve(name+"-local-"+h.String()[:7], h); err != nil {
+		if _, err := s.preserve(name+"-local-"+sha7(h), h); err != nil {
 			return err
 		}
 	}
@@ -417,6 +417,11 @@ func sortedKeys(m map[string]plumbing.Hash) []string {
 	sort.Strings(out)
 	return out
 }
+
+// sha7 is the 7-digit hash in preserved ref names (<name>-<sha7>,
+// <name>-local-<sha7>, §11.2). The names are stored refs that admins and
+// clones see, so the length is fixed here, not tied to display abbreviations.
+func sha7(h plumbing.Hash) string { return h.String()[:7] }
 
 // short turns a full ref name into its short form for messages.
 func short(full string) string { return plumbing.ReferenceName(full).Short() }

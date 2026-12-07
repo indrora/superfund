@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/go-git/go-git/v5/plumbing"
+
+	"github.com/indrora/superfund/internal/gitutil"
 )
 
 // Summary renders an event's payload as one human-readable line, for
@@ -129,9 +131,5 @@ func summarizeChange(d ChangeData) string {
 	return b.String()
 }
 
-func short(h string) string {
-	if len(h) > 7 {
-		return h[:7]
-	}
-	return h
-}
+// short abbreviates a hash the way the web UI does.
+func short(h string) string { return gitutil.ShortHash(h) }

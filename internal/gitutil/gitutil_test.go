@@ -16,6 +16,15 @@ import (
 	"github.com/indrora/superfund/internal/names"
 )
 
+func TestShortHash(t *testing.T) {
+	full := strings.Repeat("0123456789", 4)
+	for in, want := range map[string]string{full: full[:ShortHashLen], "abc": "abc", "": ""} {
+		if got := ShortHash(in); got != want {
+			t.Errorf("ShortHash(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 // put stores an encodable object and returns its hash.
 func put(t *testing.T, st *memory.Storage, o interface {
 	Encode(plumbing.EncodedObject) error

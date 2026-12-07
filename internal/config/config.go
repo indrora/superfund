@@ -451,7 +451,9 @@ func (c *Config) IsMirror(name string) bool {
 }
 
 // RestartRequired lists settings that differ between old and c that can't be
-// applied by a reload (DESIGN.md §4: listener addresses and TLS).
+// applied by a reload (DESIGN.md §4: listener addresses, TLS, the data root and
+// keyfile, and the settings services read only when they start). Keep it in
+// step with the values App.Reload pins to their old values.
 func (c *Config) RestartRequired(old *Config) []string {
 	var out []string
 	if old == nil {
@@ -469,6 +471,22 @@ func (c *Config) RestartRequired(old *Config) []string {
 	if old.Server.HTTP.TLSCert != c.Server.HTTP.TLSCert || old.Server.HTTP.TLSKey != c.Server.HTTP.TLSKey ||
 		strings.Join(old.Server.HTTP.AutocertDomains, ",") != strings.Join(c.Server.HTTP.AutocertDomains, ",") {
 		out = append(out, "server.http TLS settings")
+	}
+	if strings.Join(old.Server.HTTP.TrustedProxies, ",") != strings.Join(c.Server.HTTP.TrustedProxies, ",") {
+		// Handed to the HTTP router once, when it is built.
+		out = append(out, "server.http.trusted_proxies")
+	}
+	if old.Server.Hooks.User != c.Server.Hooks.User || old.Server.Hooks.Group != c.Server.Hooks.Group {
+		// The hooks user is resolved once per process (§9.5).
+		out = append(out, "server.hooks.user/group")
+	}
+	if old.Server.Hooks.Workers != c.Server.Hooks.Workers {
+		// Sizes the hook worker slots when hooks.Run starts.
+		out = append(out, "server.hooks.workers")
+	}
+	if old.Search.Workers != c.Search.Workers {
+		// Index workers are started once, in search.Run.
+		out = append(out, "search.workers")
 	}
 	if old.Repos.Root != c.Repos.Root {
 		out = append(out, "repos.root")

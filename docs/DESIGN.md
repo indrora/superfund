@@ -109,6 +109,18 @@ cache invalidator are subscribers. Chain-push will be added later as one more su
 The bus is an in-process fan-out with a bounded buffered channel per subscriber. It uses no
 external broker. A subscriber that falls behind gets a warning logged and never blocks a push.
 
+**Missed events.** Events are recorded before they are fanned out, so a drop never loses a log
+entry. The subscriber is told about it: `Subscription.Missed` is a coalesced signal, and
+`TakeMissed` returns one payload-free event (type and repo) per distinct pair dropped since
+the last call, so memory stays bounded by repos × types. Each subscriber makes up for drops
+in its own way:
+
+- **search** re-checks every repo and every indexed name, as at startup (§10.1);
+- **hooks** can't run hooks for pushes whose refs are unknown, so each affected repo gets a
+  `hook.skipped` event saying events were dropped (§9.5);
+- the **archive cache** drops the named repos' archives, and everything if it missed a
+  rename (the old name is unknown) or a cache flush.
+
 ### 3.1 Package layout
 
 ```
@@ -127,7 +139,20 @@ internal/search/          zoekt indexing queue + searcher + query rewriting
 internal/archive/         zip / tar.gz / bundle writers + disk LRU
 internal/render/          chroma highlighting, goldmark + bluemonday
 internal/web/             gin routes, handlers, templates/, static/
+internal/names/           repo names, and the one file-name standard (§5.1)
+internal/gitutil/         shared git plumbing: HEAD, tags, tree walks, push checks
+internal/app/             wiring, reload, background loops, shutdown
 ```
+
+### 3.2 Shutdown
+
+On SIGINT/SIGTERM the background loops' context ends, then `internal/app` stops the SSH and
+HTTP listeners **at the same time, each with its own grace period** (10s). One shared
+deadline would let a slow HTTP clone use up the time open pushes were meant to get. When a
+listener's grace runs out, its remaining connections are cut and the app waits up to 5s more
+(`sshd.DrainTimeout`) for their handlers to return, so nothing is still writing refs or
+events when the store closes. Hooks still queued at shutdown, and a hook killed by it, are
+recorded as `hook.skipped` / `hook.run` with reason "server shutting down" (§9.5).
 
 ---
 
@@ -212,9 +237,11 @@ hooks user/group that cannot be applied on Unix (§9.4). Reject secrets written 
 `token =` key does not exist on purpose).
 
 **Reload:** SIGHUP on Unix and `functl config reload` everywhere. These reload hot: admin
-keys, mirrors (add/remove/cadence), hook defaults, log retention, search settings. Listener
-addresses, TLS, `repos.root` and `repos.keyfile` need a restart, and a reload that changes them
-logs a warning and keeps the old values.
+keys, mirrors (add/remove/cadence), `run_hooks` and the hook timeout/output defaults, log
+retention, search debounce and ref limit, the archive cache size. Listener addresses, TLS,
+`trusted_proxies`, `repos.root`, `repos.keyfile`, and the settings a service reads only when
+it starts (`hooks.user`/`hooks.group`, `hooks.workers`, `search.workers`) need a restart. A
+reload that changes them logs a warning and keeps the old values (`config.RestartRequired`).
 
 ### 4.1 `functl` editing `config.toml`
 
@@ -250,7 +277,9 @@ root/
   trash/<name>-<unixts>.git/   soft-deleted repos
   index/                       zoekt shards
   cache/archives/<name>/       <sha>.zip, <sha>.tar.gz, <refstate>.bundle
-  tmp/                         hook checkouts, partial archives (cleared at startup)
+  tmp/                         hook checkouts, push quarantines, partial archives
+                               (cleared at startup)
+  autocert/                    Let's Encrypt certificates (only with autocert_domains)
 ```
 
 ### 5.1 Repo names
@@ -262,6 +291,21 @@ root/
   matters)**
 - SSH accepts `/repo/NAME.git`, `repo/NAME.git`, `/NAME.git`, `NAME.git` and `NAME`.
   Displayed URLs always use `/repo/NAME.git`.
+- Names that end in `.` or are Windows device names (`con`, `aux.c`, ...) are refused on
+  every OS.
+
+**File names (`internal/names`).** One standard on every OS, so a push accepted, archived or
+checked out on Linux behaves the same on Windows and macOS:
+
+- `CheckTreePath`, for every path read out of a git tree (push checks, archives, search,
+  hook checkouts), refuses what git refuses everywhere (`core.protectNTFS`/`protectHFS`):
+  empty, `.` and `..` components, NUL, backslashes, and every spelling of `.git` some
+  filesystem treats as the real thing (any case, trailing dots/spaces, `::$INDEX_ALLOCATION`,
+  `GIT~1`, HFS+ ignorable code points).
+- `CheckPortable` / `CheckPortablePath`, for names the server creates on its own disk (hook
+  checkout files), add: Windows' forbidden characters `<>:"|?*`, device names with any
+  extension, trailing dots and spaces, control characters, invalid UTF-8, and components over
+  255 bytes.
 
 ### 5.2 Badger keyspace
 
@@ -366,7 +410,18 @@ The order matters. Authorization happens **before** any objects are written.
    read and discarded so the client can receive its report, and the repo is not created.
 5. If the repo is missing, create it (`PlainInit`, bare, under the per-name lock). Two
    simultaneous first pushes are fine: the loser uses the winner's repo.
-6. Store the pack (`packfile.UpdateObjectStorage`). Then branches must point at commits.
+6. Store the pack in a **quarantine**: a scratch object store under `root/tmp/push-*`, on
+   the same filesystem as the repos. `gitutil.CheckIncoming` then vets it against the
+   repository, like git's `receive.fsckObjects` plus its connectivity check: every new tip
+   exists, every incoming commit, tree and tag links only to objects in the push or the
+   repository (submodule entries excepted), and every tree entry name passes
+   `names.CheckTreePath` (§5.1). Only if that passes are the object files moved in (index
+   files before their packs). Otherwise every ref is refused (`missing necessary objects`
+   or `tree contains an unsafe path`), nothing is stored, and an auto-created repo is
+   removed again. The repository is trusted to be complete, because everything in it passed
+   this check, so the walk covers only the incoming objects. Clients are asked for
+   self-contained packs (`no-thin`), so the quarantine needs no read-through to the
+   repository. Then branches must point at commits.
 7. Under the repo lock, apply each allowed command with **compare-and-set**: the ref's
    current value must equal the client's old id (`stale info` otherwise), creates must not
    exist yet, and deletes must match.
@@ -385,13 +440,14 @@ The order matters. Authorization happens **before** any objects are written.
 
 - Only `refs/heads/*` and `refs/tags/*` can be written, with valid names.
   `refs/superfund/*` is reserved.
-- Non-admins can't delete the branch HEAD points to.
+- The **default branch** (HEAD's target) can only be deleted last. Deleting it while any
+  other branch or tag would remain is refused, and the client is told how to delete the
+  repository instead: delete every other branch and tag, then
+  `git push --force origin :<default>`. Deleting it as the last ref **deletes the
+  repository**: it moves to the trash (`repo.delete`, note "last branch deleted by push"),
+  where an admin can restore it. The refs are re-read under the repo lock, so a concurrent
+  push that added a ref keeps the repository. The same rule applies to admins.
 - Force pushes are **allowed**, since this is a dumping ground, and **logged** as `force`.
-
-**Known gap:** objects are not checked for full connectivity after unpack. Only each new
-ref tip is checked to exist, and branch tips are checked to be commits. A keyholder could
-push a pack missing objects and break clones of that repo. This is the same trust level
-as the pushes themselves (§16 R1). A bounded walk could be added later.
 
 ---
 
@@ -477,11 +533,19 @@ then `.superfund/post-push` through `sh.exe` if one is on `PATH` (Git for Window
   flagged `mirror`. Whether hooks are enabled is checked when the push arrives and again
   before the hook runs, so a `functl repo hooks --enabled off` takes effect for queued jobs.
 - **Queue:** each repo has a FIFO of at most 64 jobs. A full queue records `hook.skipped`.
-  Each repo is handed to one worker at a time, which keeps that repo's hooks in push order.
-  `hooks.workers` is read at startup. `functl status` shows the queue depth.
+  A repo with queued jobs has one drain goroutine that runs them one at a time, in push
+  order, and exits when its queue is empty. Each running hook holds one of `hooks.workers`
+  slots, so at most that many run at once across all repos; a job waiting for a slot stays
+  in the queue (and in `functl status`'s queue depth). `hooks.workers` is read at startup.
+- **Dropped events:** if the bus drops push events (§3), the refs they updated are unknown,
+  so their hooks can't run; each affected repo with hooks enabled gets a `hook.skipped`
+  saying events were dropped.
+- **Shutdown:** a running hook is killed (its context ends) and recorded as `hook.run` with
+  error "server shutting down"; every job still queued is recorded as `hook.skipped` with
+  that reason. Nothing is dropped silently.
 - **Checkout:** go-git writes the tree to `root/tmp/hook-<ulid>` (mode 0700, chowned to the
-  hooks user). Every path is validated: no `..`, empty or absolute parts, no `\`, `:` or NUL,
-  and on Windows no trailing dots or spaces. Files are created with `O_EXCL`, so entries
+  hooks user). Every path must pass `names.CheckPortablePath` (§5.1), the same rule on
+  every OS, so a hook that checks out on Linux checks out on Windows too. Files are created with `O_EXCL`, so entries
   that collide by case are refused. Symlinks are created only on Unix, and only after every
   file is written, so nothing is ever written through one. Each symlink's parent must
   resolve inside the checkout. Submodules are skipped.
@@ -538,6 +602,12 @@ then `.superfund/post-push` through `sh.exe` if one is on `PATH` (Git for Window
 - Deleting a repo (trash) removes its shards. A repo that changes visibility does not need
   a reindex, because filtering happens at query time.
 - `functl reindex [REPO]` forces a run, or a full rebuild if no repo is given.
+- **Queue:** a repo waiting for a worker is held once (a queued run absorbs further
+  enqueues), so the queue is bounded by the number of repos and never drops one, however
+  many the startup catch-up or a full reindex queues.
+- **Missed events:** if the bus dropped events for the indexer (§3), it re-runs the startup
+  catch-up: every repo, and every name that still has shards, is checked; a run reindexes
+  what changed and drops the index of repos that no longer exist.
 
 ### 10.2 Querying
 
@@ -624,6 +694,14 @@ config, clears `meta.mirror`, and keeps all refs. From then on it is pushable.
   by suffix pattern. A real upstream branch called `x-deleted-2020-01-01-00-00` is still
   mirrored normally. Only refs Superfund made itself are exempt from "deleted" detection and
   are moved aside on a collision.
+- **The state is saved as each preserved ref is made**, before the ref is written, not once
+  at the end of the sync. A crash in between leaves the state naming a ref that doesn't
+  exist (harmless), never the reverse, which would make our ref look like an upstream branch
+  deleted upstream and preserve it again.
+- **Unreadable state** doesn't stop a mirror: it is logged as an error and the sync runs
+  with fresh state, which then replaces it. History lives in the repo, so nothing is lost;
+  the cost is that refs preserved earlier no longer look like ours and are preserved once
+  more as `-deleted-` refs.
 - An empty `timestamp_branch` (with `timestamp = true`) means upstream's default branch.
 - An upstream that advertises no refs is an error, not "everything was deleted". A
   misconfigured URL or a wiped upstream never triggers a mass rename.
@@ -902,7 +980,7 @@ functl gc [<repo>]                          # M8
 |---|---|---|
 | R1 | **In-repo hooks = arbitrary code execution for every keyholder.** | Accepted (decided). Mitigated by the privilege drop, clean env, timeout and throwaway checkout. No sandbox in v1. Windows has no privilege drop at all. |
 | R2 | **Public IPs and fingerprints in the web event log.** IP addresses are personal data in some jurisdictions. | Decided as-is. `log.web_show_remote_addr` exists so this can be turned off without a code change. |
-| R3 | Protocol limits: no protocol v2, no shallow/partial clone, no thin packs, pushes are not atomic across refs, no post-unpack connectivity check. | Accepted. The protocol loops in `internal/gitproto` are small and covered by end-to-end tests with real `git`/`ssh` (clone, incremental fetch, force push, tags, refusals). |
+| R3 | Protocol limits: no protocol v2, no shallow/partial clone, no thin packs, pushes are not atomic across refs. (Connectivity is now checked before a push's objects are kept, §7.2.) | Accepted. The protocol loops in `internal/gitproto` are small and covered by end-to-end tests with real `git`/`ssh` (clone, incremental fetch, force push, tags, refusals). |
 | R4 | Zoekt has **no tagged releases** (pseudo-versions only), brings a heavy dependency tree (gRPC, protobuf, opentracing), and caps at 64 refs per repo. | Pin a pseudo-version and wrap behind `internal/search` so it can be replaced. The ref cap is handled by §10.3. A probe build (2026-12-06) of zoekt `index`/`query`/`search` + go-git server + wish/log v2 succeeded for windows/linux/freebsd/darwin amd64 (~31 MB binary). |
 | R5 | `functl` editing `config.toml` is text surgery. | Re-parse and validate before an atomic rename, keep a `.bak`, refuse ambiguous edits, detect concurrent external edits. |
 | R6 | Lowercasing repo names. | Chosen for cross-platform safety. Revisit if mixed case is wanted. |

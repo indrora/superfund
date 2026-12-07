@@ -20,6 +20,17 @@ import (
 // are not, and a hostile repository could otherwise make us spin.
 const MaxTagDepth = 16
 
+// ShortHashLen is how many hex digits of an object id are shown to people.
+const ShortHashLen = 10
+
+// ShortHash abbreviates a hex object id for display, so the web UI and event
+// summaries show a commit the same way. Shorter input is returned as is.
+// Not for names that are stored or published (archive directory names,
+// preserved mirror refs): those keep their own documented lengths.
+func ShortHash(h string) string {
+	return h[:min(len(h), ShortHashLen)]
+}
+
 var (
 	// ErrTagChain is returned for a chain of tags longer than MaxTagDepth.
 	ErrTagChain = errors.New("tag chain too long")
