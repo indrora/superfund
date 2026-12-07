@@ -104,6 +104,9 @@ dev-init:
 
     [server.hooks]
     run_hooks = true
+    # Dev: hooks run as you. In production, run as root and set a hooks user.
+    user = ""
+    group = ""
 
     [repos]
     keyfile = "my_keys"
