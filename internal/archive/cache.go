@@ -9,12 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	"charm.land/log/v2"
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/names"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -58,13 +58,11 @@ func NewCache(dir, tmp string, max func() int64, logger *log.Logger) (*Cache, er
 // Dir is the cache's root.
 func (c *Cache) Dir() string { return c.dir }
 
-// safe reports whether a path component is fine to use as a file name.
-func safe(s string) bool {
-	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, `/\:`+"\x00")
-}
-
+// path maps a key to its file. Repos are canonical repo names, and files
+// are "<lowercase hex>.<ext>", which fit the same rules: no separators, no
+// "..", no device names, so neither can step outside the cache.
 func (c *Cache) path(repo, file string) (string, error) {
-	if !safe(repo) || !safe(file) {
+	if names.Validate(repo) != nil || names.Validate(file) != nil {
 		return "", fmt.Errorf("archive: bad cache key %q/%q", repo, file)
 	}
 	return filepath.Join(c.dir, repo, file), nil
@@ -72,8 +70,8 @@ func (c *Cache) path(repo, file string) (string, error) {
 
 // DropRepo removes everything cached for a repo.
 func (c *Cache) DropRepo(repo string) error {
-	if !safe(repo) {
-		return fmt.Errorf("archive: bad repo name %q", repo)
+	if err := names.Validate(repo); err != nil {
+		return fmt.Errorf("archive: %w", err)
 	}
 	return os.RemoveAll(filepath.Join(c.dir, repo))
 }
@@ -139,21 +137,33 @@ func (c *Cache) handle(ev events.Event) {
 	}
 }
 
-// Size is the total size of cached files.
-func (c *Cache) Size() (int64, int, error) {
-	var total int64
-	var n int
-	err := filepath.WalkDir(c.dir, func(_ string, d fs.DirEntry, err error) error {
+// cachedFile is one file in the cache.
+type cachedFile struct {
+	path string
+	size int64
+	used time.Time // mtime, bumped on every hit
+}
+
+// files lists the cached files and their total size. Unreadable entries
+// (say, removed mid-walk) are skipped so eviction still sees the rest.
+func (c *Cache) files() (files []cachedFile, total int64) {
+	_ = filepath.WalkDir(c.dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
-			return err
+			return nil
 		}
 		if info, err := d.Info(); err == nil {
+			files = append(files, cachedFile{p, info.Size(), info.ModTime()})
 			total += info.Size()
-			n++
 		}
 		return nil
 	})
-	return total, n, err
+	return files, total
+}
+
+// Size is the total size and number of cached files.
+func (c *Cache) Size() (int64, int) {
+	files, total := c.files()
+	return total, len(files)
 }
 
 // Serve writes the archive identified by repo/file to w, from the cache if
@@ -245,46 +255,20 @@ func (c *Cache) buildTee(ctx context.Context, p string, w io.Writer, build func(
 		return nil
 	}
 	keep = true
-	go c.maybeEvict()
+	go c.evict(false)
 	return nil
 }
 
-// maybeEvict runs evict unless one is already running.
-func (c *Cache) maybeEvict() {
-	if !c.evictMu.TryLock() {
+// evict deletes least recently used files until the cache is under budget.
+// Builds don't wait: if an eviction is already running, it will do.
+func (c *Cache) evict(wait bool) {
+	if wait {
+		c.evictMu.Lock()
+	} else if !c.evictMu.TryLock() {
 		return
 	}
 	defer c.evictMu.Unlock()
-	c.evictLocked()
-}
-
-// evict deletes least recently used files until the cache is under budget.
-func (c *Cache) evict() {
-	c.evictMu.Lock()
-	defer c.evictMu.Unlock()
-	c.evictLocked()
-}
-
-func (c *Cache) evictLocked() {
-	type file struct {
-		path string
-		size int64
-		used time.Time
-	}
-	var files []file
-	var total int64
-	_ = filepath.WalkDir(c.dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		files = append(files, file{p, info.Size(), info.ModTime()})
-		total += info.Size()
-		return nil
-	})
+	files, total := c.files()
 	budget := c.max()
 	if total <= budget {
 		return

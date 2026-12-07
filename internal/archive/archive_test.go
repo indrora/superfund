@@ -311,7 +311,7 @@ func TestCacheDiscardsPartial(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(c.Dir(), "demo", "x.zip")); err == nil {
 		t.Error("partial archive was cached")
 	}
-	if _, n, _ := c.Size(); n != 0 {
+	if _, n := c.Size(); n != 0 {
 		t.Errorf("%d files cached", n)
 	}
 }
@@ -333,8 +333,8 @@ func TestCacheEvicts(t *testing.T) {
 		_ = os.Chtimes(filepath.Join(c.Dir(), "demo", name), old, old)
 	}
 	budget.Store(25)
-	c.evict()
-	total, n, _ := c.Size()
+	c.evict(true)
+	total, n := c.Size()
 	if total > 25 || n != 2 {
 		t.Errorf("after eviction: %d bytes in %d files", total, n)
 	}
@@ -344,7 +344,7 @@ func TestCacheEvicts(t *testing.T) {
 	if err := c.DropRepo("demo"); err != nil {
 		t.Fatal(err)
 	}
-	if _, n, _ := c.Size(); n != 0 {
+	if _, n := c.Size(); n != 0 {
 		t.Error("DropRepo left files")
 	}
 	if _, err := c.path("..", "x"); err == nil {
