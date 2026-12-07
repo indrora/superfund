@@ -155,6 +155,8 @@ func TestValidationErrors(t *testing.T) {
 		"mirror local path":     {"[[repos.mirror]]\nname=\"a\"\nupstream=\"/etc/x\"\n", `"/etc/x": scheme must be`},
 		"mirror url password":   {"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://u:p@h/x\"\n", "not the URL"},
 		"mirror two auths":      {"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\nauth_token_env=\"A\"\nauth_token_file=\"f\"\n", "set only one of"},
+		"token over http":       {"[[repos.mirror]]\nname=\"a\"\nupstream=\"http://example.com/x\"\nauth_token_env=\"A\"\n", "sent in clear over http"},
+		"push token over http":  {"[[repos.push_mirror]]\nrepo=\"a\"\nremote=\"http://example.com/x\"\nauth_token_file=\"f\"\n", "sent in clear over http"},
 		"ssh key no known":      {"[[repos.mirror]]\nname=\"a\"\nupstream=\"ssh://h/x\"\nssh_key=\"k\"\n", "ssh_key requires ssh_known_hosts"},
 		"ts branch no ts":       {"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\ntimestamp_branch=[\"main\"]\n", "timestamp = false"},
 		"ts branch full ref":    {"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\ntimestamp=true\ntimestamp_branch=[\"refs/heads/main\"]\n", "want a plain branch name"},
@@ -169,6 +171,23 @@ func TestValidationErrors(t *testing.T) {
 		_, err := Parse([]byte(c.src), filepath.Join(base(), "c.toml"))
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err = %v, want one containing %q", name, err, c.want)
+		}
+	}
+}
+
+// A token over plain http is refused only when it would leave the machine:
+// loopback upstreams (a local test server, an ssh tunnel) are allowed, and an
+// http upstream with no token is fine.
+func TestTokenOverHTTPLoopback(t *testing.T) {
+	for _, src := range []string{
+		"[[repos.mirror]]\nname=\"a\"\nupstream=\"http://127.0.0.1:8080/x\"\nauth_token_env=\"A\"\n",
+		"[[repos.mirror]]\nname=\"a\"\nupstream=\"http://localhost/x\"\nauth_token_file=\"f\"\n",
+		"[[repos.mirror]]\nname=\"a\"\nupstream=\"http://[::1]/x\"\nauth_token_env=\"A\"\n",
+		"[[repos.mirror]]\nname=\"a\"\nupstream=\"http://example.com/x\"\n",
+		"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://example.com/x\"\nauth_token_env=\"A\"\n",
+	} {
+		if _, err := Parse([]byte(src), filepath.Join(base(), "c.toml")); err != nil {
+			t.Errorf("%q: %v", src, err)
 		}
 	}
 }

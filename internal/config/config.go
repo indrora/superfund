@@ -325,7 +325,7 @@ func (c *Config) Validate() error {
 		if _, err := UpstreamURL(m.Upstream); err != nil {
 			add("%s.upstream: %v", where, err)
 		}
-		if err := checkAuth(m.AuthTokenEnv, m.AuthTokenFile, m.SSHKey, m.SSHKnownHosts); err != nil {
+		if err := checkAuth(m.Upstream, m.AuthTokenEnv, m.AuthTokenFile, m.SSHKey, m.SSHKnownHosts); err != nil {
 			add("%s: %v", where, err)
 		}
 		if !m.Timestamp && len(m.TimestampBranch) > 0 {
@@ -346,7 +346,7 @@ func (c *Config) Validate() error {
 		if _, err := UpstreamURL(m.Remote); err != nil {
 			add("%s.remote: %v", where, err)
 		}
-		if err := checkAuth(m.AuthTokenEnv, m.AuthTokenFile, m.SSHKey, m.SSHKnownHosts); err != nil {
+		if err := checkAuth(m.Remote, m.AuthTokenEnv, m.AuthTokenFile, m.SSHKey, m.SSHKnownHosts); err != nil {
 			add("%s: %v", where, err)
 		}
 	}
@@ -368,8 +368,10 @@ func (c *Config) Validate() error {
 }
 
 // checkAuth allows at most one credential source: a token (env or file) or an
-// SSH key. known_hosts goes with an SSH key and nothing else.
-func checkAuth(tokenEnv, tokenFile, sshKey, knownHosts string) error {
+// SSH key. known_hosts goes with an SSH key and nothing else. A token is
+// refused over plain http, which would send it in clear, except to a
+// loopback host (a local test server).
+func checkAuth(upstream, tokenEnv, tokenFile, sshKey, knownHosts string) error {
 	n := 0
 	for _, s := range []string{tokenEnv, tokenFile, sshKey} {
 		if s != "" {
@@ -386,7 +388,22 @@ func checkAuth(tokenEnv, tokenFile, sshKey, knownHosts string) error {
 		// No trust-on-first-use (§11.2): an SSH upstream must be pinned.
 		return errors.New("ssh_key requires ssh_known_hosts")
 	}
+	if tokenEnv != "" || tokenFile != "" {
+		if u, err := url.Parse(strings.TrimPrefix(strings.TrimSpace(upstream), "git+")); err == nil &&
+			u.Scheme == "http" && !isLoopback(u.Hostname()) {
+			return errors.New("a token would be sent in clear over http; use an https upstream")
+		}
+	}
 	return nil
+}
+
+// isLoopback reports whether host is localhost or a loopback address.
+func isLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // UpstreamURL turns a configured upstream into a URL go-git accepts. A leading
