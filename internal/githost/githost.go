@@ -236,8 +236,9 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 		}
 	}
 	var trashed *repo.TrashEntry
+	var keptErr error // why an emptied repository could not be trashed
 	if deleteRepo && len(updates) > 0 {
-		trashed = s.deleteIfEmptyLocked(name, st, id)
+		trashed, keptErr = s.deleteIfEmptyLocked(name, st, id)
 	}
 	if trashed != nil {
 		// The repository is gone: no HEAD to fix, and DeleteLocked bumped refgen.
@@ -263,6 +264,9 @@ func (s *Service) ReceivePack(ctx context.Context, name string, id Identity, r i
 	}
 	if trashed != nil {
 		sess.Message(fmt.Sprintf("Deleted repository %s: its last branch is gone. It is in the trash as %s; an admin can restore it.", name, trashed.ID))
+	}
+	if keptErr != nil {
+		sess.Message(keptMessage(name, keptErr))
 	}
 	for _, res := range results {
 		if !res.OK() {
@@ -480,23 +484,35 @@ can restore it.`, head.Short(), others, head.Short(), head.Short())
 // deleteIfEmptyLocked trashes the repository after a push deleted its
 // default branch, if no branch or tag is left; the caller holds the repo
 // lock. It re-reads the refs under that lock, since a concurrent push may
-// have added one since step 3. It returns nil if the repository stays.
-func (s *Service) deleteIfEmptyLocked(name string, st storer.ReferenceStorer, id Identity) *repo.TrashEntry {
+// have added one since step 3. It returns a nil entry if the repository
+// stays, with the error if it stays only because trashing it failed.
+func (s *Service) deleteIfEmptyLocked(name string, st storer.ReferenceStorer, id Identity) (*repo.TrashEntry, error) {
 	left, err := refsAfter(st, nil, nil)
 	if err != nil {
 		s.Log.Warn("could not list refs after deleting the default branch", "repo", name, "err", err)
-		return nil
+		return nil, nil
 	}
 	if len(left) > 0 {
-		return nil // fixHEAD picks a new default branch
+		return nil, nil // fixHEAD picks a new default branch
 	}
 	entry, err := s.Repos.DeleteLocked(name, id.Key.Name())
 	if err != nil {
-		// The refs are gone either way; the empty repository stays.
+		// The refs are gone either way; the empty repository stays, whole.
 		s.Log.Error("could not delete emptied repository", "repo", name, "err", err)
-		return nil
+		return nil, err
 	}
-	return &entry
+	return &entry, nil
+}
+
+// keptMessage tells the pusher that their last branch is gone but the
+// repository could not be trashed (err from DeleteLocked). The error itself
+// can hold server paths, so only its kind is passed on.
+func keptMessage(name string, err error) string {
+	why := "an internal error"
+	if errors.Is(err, repo.ErrInUse) {
+		why = "it is in use (a clone or fetch is still reading it)"
+	}
+	return fmt.Sprintf("Could not move repository %s to the trash: %s. Its branches are deleted but the empty repository remains; push a branch to use it again, or ask an admin to delete it (functl repo delete %s).", name, why, name)
 }
 
 // checkObject verifies, after the pack is stored, that a branch points at a
