@@ -9,7 +9,6 @@ package config
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -19,6 +18,7 @@ import (
 	"sync"
 
 	"github.com/indrora/superfund/internal/fsutil"
+	"github.com/pelletier/go-toml/v2"
 )
 
 // ErrEditByHand means an automatic edit wasn't safe.
@@ -27,10 +27,13 @@ var ErrEditByHand = errors.New("can't edit config.toml safely; please edit it by
 var (
 	editMu         sync.Mutex // serializes functl edits within this process
 	mirrorHeaderRe = regexp.MustCompile(`^\s*\[\[\s*repos\s*\.\s*mirror\s*\]\]\s*(#.*)?$`)
-	anyHeaderRe    = regexp.MustCompile(`^\s*\[`)
-	nameLineRe     = regexp.MustCompile(`^\s*name\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(#.*)?$`)
-	commentRe      = regexp.MustCompile(`^\s*#`)
 )
+
+// startsWith reports whether line's first non-blank text is prefix: "[" for a
+// table header, "#" for a comment.
+func startsWith(line, prefix string) bool {
+	return strings.HasPrefix(strings.TrimSpace(line), prefix)
+}
 
 // EditFile applies edit to the config file at path. The result must parse
 // and validate, and check(old, new) must accept it. The file is written
@@ -40,41 +43,30 @@ func EditFile(path string, edit func([]byte) ([]byte, error), check func(old, ne
 	editMu.Lock()
 	defer editMu.Unlock()
 
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	before := sha256.Sum256(data)
-	oldCfg, err := Parse(data, path)
-	if err != nil {
-		return fmt.Errorf("the current config doesn't load, so it won't be edited: %w", err)
-	}
-	newData, err := edit(data)
-	if err != nil {
-		return err
-	}
-	newCfg, err := Parse(newData, path)
-	if err != nil {
-		return fmt.Errorf("%w (the edit would make it invalid: %v)", ErrEditByHand, err)
-	}
-	if check != nil {
-		if err := check(oldCfg, newCfg); err != nil {
-			return fmt.Errorf("%w (%v)", ErrEditByHand, err)
+	return fsutil.EditFile(path, 0o600, func(data []byte) ([]byte, error) {
+		if data == nil {
+			// A missing config is never created by an edit.
+			return nil, fmt.Errorf("%s: %w", path, os.ErrNotExist)
 		}
-	}
-	// Someone may have edited the file while we worked.
-	now, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if sha256.Sum256(now) != before {
-		return errors.New("config.toml changed on disk while editing; try again")
-	}
-	return fsutil.WriteFileAtomic(path, newData, info.Mode().Perm(), true)
+		oldCfg, err := Parse(data, path)
+		if err != nil {
+			return nil, fmt.Errorf("the current config doesn't load, so it won't be edited: %w", err)
+		}
+		newData, err := edit(data)
+		if err != nil {
+			return nil, err
+		}
+		newCfg, err := Parse(newData, path)
+		if err != nil {
+			return nil, fmt.Errorf("%w (the edit would make it invalid: %v)", ErrEditByHand, err)
+		}
+		if check != nil {
+			if err := check(oldCfg, newCfg); err != nil {
+				return nil, fmt.Errorf("%w (%v)", ErrEditByHand, err)
+			}
+		}
+		return newData, nil
+	})
 }
 
 // mirrorBlock is the line span [start, end) of one [[repos.mirror]] table,
@@ -98,27 +90,27 @@ func mirrorBlocks(lines []string) []mirrorBlock {
 		}
 		b := mirrorBlock{start: i, end: len(lines)}
 		// Comments right above the header describe it.
-		for b.start > 0 && commentRe.MatchString(lines[b.start-1]) {
+		for b.start > 0 && startsWith(lines[b.start-1], "#") {
 			b.start--
 		}
 		for j := i + 1; j < len(lines); j++ {
-			if anyHeaderRe.MatchString(lines[j]) {
+			if startsWith(lines[j], "[") {
 				b.end = j
 				break
 			}
 		}
 		// ...and comments right above the next header belong to it.
-		for b.end > i+1 && b.end < len(lines) && commentRe.MatchString(lines[b.end-1]) {
+		for b.end > i+1 && b.end < len(lines) && startsWith(lines[b.end-1], "#") {
 			b.end--
 		}
-		for j := i + 1; j < b.end; j++ {
-			if m := nameLineRe.FindStringSubmatch(lines[j]); m != nil {
-				if b.name != "" {
-					b.name = "\x00ambiguous" // two name lines: don't touch it
-					break
-				}
-				b.name = m[1] + m[2]
-			}
+		// Let the TOML parser read the name, quoting and all. A body that
+		// doesn't parse on its own (a duplicate name, say) leaves the name
+		// empty, so the block is never matched and never cut.
+		var body struct {
+			Name string `toml:"name"`
+		}
+		if toml.Unmarshal([]byte(strings.Join(lines[i+1:b.end], "\n")), &body) == nil {
+			b.name = body.Name
 		}
 		out = append(out, b)
 	}
@@ -127,6 +119,10 @@ func mirrorBlocks(lines []string) []mirrorBlock {
 
 // RemoveMirrorText cuts the [[repos.mirror]] block named name.
 func RemoveMirrorText(data []byte, name string) ([]byte, error) {
+	if name == "" {
+		// Unreadable blocks have an empty name; never match those.
+		return nil, fmt.Errorf("%w (empty mirror name)", ErrEditByHand)
+	}
 	lines := splitLines(data)
 	var found []mirrorBlock
 	for _, b := range mirrorBlocks(lines) {

@@ -98,24 +98,23 @@ func (f *File) Add(line string) (Key, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	data, err := f.readForEdit()
+	err = f.edit(func(data []byte, ks []Key) ([]byte, error) {
+		if NewSet(ks).Has(k.Fingerprint) {
+			return nil, fmt.Errorf("%w: %s", ErrExists, k.Fingerprint)
+		}
+		var b bytes.Buffer
+		b.Write(data)
+		if len(data) > 0 && data[len(data)-1] != '\n' {
+			b.WriteByte('\n')
+		}
+		b.WriteString(k.AuthorizedLine())
+		b.WriteByte('\n')
+		return b.Bytes(), nil
+	})
 	if err != nil {
 		return Key{}, err
 	}
-	if NewSet(mustParse(data)).Has(k.Fingerprint) {
-		return Key{}, fmt.Errorf("%w: %s", ErrExists, k.Fingerprint)
-	}
-	var b bytes.Buffer
-	b.Write(data)
-	if len(data) > 0 && data[len(data)-1] != '\n' {
-		b.WriteByte('\n')
-	}
-	b.WriteString(k.AuthorizedLine())
-	b.WriteByte('\n')
-	if err := fsutil.WriteFileAtomic(f.path, b.Bytes(), 0o644, true); err != nil {
-		return Key{}, err
-	}
-	return k, f.reloadLocked()
+	return k, nil
 }
 
 // Remove deletes every line whose key has fingerprint fp and returns the
@@ -128,61 +127,63 @@ func (f *File) Remove(fp string) ([]Key, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	data, err := f.readForEdit()
-	if err != nil {
-		return nil, err
-	}
-	var (
-		out     bytes.Buffer
-		removed []Key
-	)
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	for sc.Scan() {
-		raw := sc.Text()
-		t := strings.TrimSpace(raw)
-		if t != "" && !strings.HasPrefix(t, "#") {
-			// readForEdit already proved every key line parses.
-			if k, err := ParseLine(t); err == nil && k.Fingerprint == fp {
-				removed = append(removed, k)
-				continue
+	var removed []Key
+	err := f.edit(func(data []byte, _ []Key) ([]byte, error) {
+		var out bytes.Buffer
+		sc := bufio.NewScanner(bytes.NewReader(data))
+		sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+		for sc.Scan() {
+			raw := sc.Text()
+			t := strings.TrimSpace(raw)
+			if t != "" && !strings.HasPrefix(t, "#") {
+				// edit already proved every key line parses.
+				if k, err := ParseLine(t); err == nil && k.Fingerprint == fp {
+					removed = append(removed, k)
+					continue
+				}
 			}
+			out.WriteString(raw)
+			out.WriteByte('\n')
 		}
-		out.WriteString(raw)
-		out.WriteByte('\n')
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	if len(removed) == 0 {
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, fp)
-	}
-	if err := fsutil.WriteFileAtomic(f.path, out.Bytes(), 0o644, true); err != nil {
-		return nil, err
-	}
-	return removed, f.reloadLocked()
-}
-
-// readForEdit returns the current file contents (empty if missing) and
-// refuses to edit a file that doesn't parse: rewriting it would either lose
-// the bad line or carry it forward silently.
-func (f *File) readForEdit() ([]byte, error) {
-	data, err := os.ReadFile(f.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
+		if err := sc.Err(); err != nil {
+			return nil, err
+		}
+		if len(removed) == 0 {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, fp)
+		}
+		return out.Bytes(), nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if _, err := Parse(data); err != nil {
-		return nil, fmt.Errorf("keyfile %s does not parse, fix it by hand first: %w", f.path, err)
-	}
-	return data, nil
+	return removed, nil
 }
 
-func mustParse(data []byte) []Key {
-	ks, _ := Parse(data)
-	return ks
+// editHook, when set by a test, runs in the middle of every edit, between
+// reading the keyfile and writing it back.
+var editHook func()
+
+// edit rewrites the keyfile with fn's result and reloads it. f.mu must be
+// held. fn gets the current contents (nil if the file is missing) and the
+// keys in them. A file that doesn't parse isn't edited, since rewriting it
+// would either lose the bad line or carry it forward silently; nor is one
+// changed by hand while fn ran (fsutil.ErrChanged), so that change isn't
+// overwritten.
+func (f *File) edit(fn func(data []byte, ks []Key) ([]byte, error)) error {
+	err := fsutil.EditFile(f.path, 0o644, func(data []byte) ([]byte, error) {
+		ks, err := Parse(data)
+		if err != nil {
+			return nil, fmt.Errorf("keyfile %s does not parse, fix it by hand first: %w", f.path, err)
+		}
+		if editHook != nil {
+			editHook()
+		}
+		return fn(data, ks)
+	})
+	if err != nil {
+		return err
+	}
+	return f.reloadLocked()
 }
 
 // Watch reloads the keyfile whenever it changes on disk, until ctx is done.

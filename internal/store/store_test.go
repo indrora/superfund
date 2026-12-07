@@ -202,6 +202,33 @@ func TestMovePrefix(t *testing.T) {
 	}
 }
 
+// TestMovePrefixLargeValues moves more bytes than fit in one Badger
+// transaction (about 10MB with default options), as a repo rename does when
+// its event log holds hook events with large output.
+func TestMovePrefixLargeValues(t *testing.T) {
+	s := open(t, "")
+	defer s.Close()
+	big := strings.Repeat("x", 64<<10)
+	const n = 300 // ~19MB in all, fewer than moveBatch entries
+	for i := range n {
+		if err := s.Put(fmt.Appendf(nil, "ev/r/old/%04d", i), big, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moved, err := s.MovePrefix(PrefixRepoEvents("old"), PrefixRepoEvents("new"))
+	if err != nil || moved != n {
+		t.Fatalf("moved %d, %v", moved, err)
+	}
+	var v string
+	if err := s.Get(fmt.Appendf(nil, "ev/r/new/%04d", n-1), &v); err != nil || v != big {
+		t.Fatalf("last value not moved intact: len %d, %v", len(v), err)
+	}
+	left := 0
+	if err := s.Scan(PrefixRepoEvents("old"), ScanOptions{}, func(_, _ []byte) error { left++; return nil }); err != nil || left != 0 {
+		t.Fatalf("%d entries left under the old prefix, %v", left, err)
+	}
+}
+
 func TestKeyspacePrefixesDontOverlap(t *testing.T) {
 	if strings.HasPrefix(string(KeyRepoEvent("foobar", "1")), string(PrefixRepoEvents("foo"))) {
 		t.Fatal("repo event prefix for foo matches foobar")

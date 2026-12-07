@@ -51,6 +51,13 @@ func TestParseDuration(t *testing.T) {
 			t.Errorf("ParseDuration(%q): want error", in)
 		}
 	}
+	// Day counts and sums that don't fit in a time.Duration must be refused,
+	// not wrapped around into some other value.
+	for _, in := range []string{"9999999999d", "2000000000d", "300000d", "200000d", "106751d24h"} {
+		if d, err := ParseDuration(in); err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Errorf("ParseDuration(%q) = %v, %v; want a too-large error", in, d.D(), err)
+		}
+	}
 	if s := Duration(48 * time.Hour).String(); s != "2d" {
 		t.Errorf("String = %q", s)
 	}
@@ -148,33 +155,37 @@ upstream = "https://example.com/x.git"
 }
 
 func TestValidationErrors(t *testing.T) {
-	cases := map[string]string{
-		"unknown key":           "[server]\nnope = 1\n",
-		"inline token":          "[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\ntoken=\"secret\"\n",
-		"bad admin key":         "[server]\nadmin_keys=[\"ssh-ed25519 garbage\"]\n",
-		"port range":            "[server.ssh]\nport = 70000\n",
-		"tls half":              "[server.http]\ntls_cert = \"c.pem\"\n",
-		"tls and autocert":      "[server.http]\ntls_cert=\"c\"\ntls_key=\"k\"\nautocert_domains=[\"x\"]\n",
-		"bad proxy":             "[server.http]\ntrusted_proxies=[\"nope\"]\n",
-		"mirror name case":      "[[repos.mirror]]\nname=\"MyMirror\"\nupstream=\"https://h/x\"\n",
-		"mirror dup":            "[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\n[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/y\"\n",
-		"mirror file scheme":    "[[repos.mirror]]\nname=\"a\"\nupstream=\"file:///etc\"\n",
-		"mirror local path":     "[[repos.mirror]]\nname=\"a\"\nupstream=\"/etc/x\"\n",
-		"mirror url password":   "[[repos.mirror]]\nname=\"a\"\nupstream=\"https://u:p@h/x\"\n",
-		"mirror two auths":      "[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\nauth_token_env=\"A\"\nauth_token_file=\"f\"\n",
-		"ssh key no known":      "[[repos.mirror]]\nname=\"a\"\nupstream=\"ssh://h/x\"\nssh_key=\"k\"\n",
-		"ts branch no ts":       "[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\ntimestamp_branch=[\"main\"]\n",
-		"ts branch full ref":    "[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\ntimestamp=true\ntimestamp_branch=[\"refs/heads/main\"]\n",
-		"max refs":              "[search]\nmax_refs_per_repo = 65\n",
-		"zero workers":          "[server.hooks]\nworkers = 0\n",
-		"bad duration":          "[repos]\nmirror_cadence = \"soon\"\n",
-		"zero cadence":          "[repos]\nmirror_cadence = \"0\"\n",
-		"bad size":              "[cache]\narchive_max = \"2GB\"\n",
-		"invalid toml (README)": "[server.ssh]\nhost=127.0.0.1\n",
+	// Each case names the error it must fail with, so a fixture broken in
+	// some other way (a typo'd key, say) can't pass by failing for the
+	// wrong reason.
+	cases := map[string]struct{ src, want string }{
+		"unknown key":           {"[server]\nnope = 1\n", "unknown field"},
+		"inline token":          {"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\ntoken=\"secret\"\n", "unknown field"},
+		"bad admin key":         {"[server]\nadmin_keys=[\"ssh-ed25519 garbage\"]\n", "server.admin_keys[0]"},
+		"port range":            {"[server.ssh]\nport = 70000\n", "server.ssh.port 70000 out of range"},
+		"tls half":              {"[server.http]\ntls_cert = \"c.pem\"\n", "tls_cert and tls_key must be set together"},
+		"tls and autocert":      {"[server.http]\ntls_cert=\"c\"\ntls_key=\"k\"\nautocert_domains=[\"x\"]\n", "not both"},
+		"bad proxy":             {"[server.http]\ntrusted_proxies=[\"nope\"]\n", "trusted_proxies[0]"},
+		"mirror name case":      {"[[repos.mirror]]\nname=\"MyMirror\"\nupstream=\"https://h/x\"\n", `canonical form "mymirror"`},
+		"mirror dup":            {"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\n[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/y\"\n", "defined more than once"},
+		"mirror file scheme":    {"[[repos.mirror]]\nname=\"a\"\nupstream=\"file:///etc\"\n", `"file:///etc": scheme must be`},
+		"mirror local path":     {"[[repos.mirror]]\nname=\"a\"\nupstream=\"/etc/x\"\n", `"/etc/x": scheme must be`},
+		"mirror url password":   {"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://u:p@h/x\"\n", "not the URL"},
+		"mirror two auths":      {"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\nauth_token_env=\"A\"\nauth_token_file=\"f\"\n", "set only one of"},
+		"ssh key no known":      {"[[repos.mirror]]\nname=\"a\"\nupstream=\"ssh://h/x\"\nssh_key=\"k\"\n", "ssh_key requires ssh_known_hosts"},
+		"ts branch no ts":       {"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\ntimestamp_branch=[\"main\"]\n", "timestamp = false"},
+		"ts branch full ref":    {"[[repos.mirror]]\nname=\"a\"\nupstream=\"https://h/x\"\ntimestamp=true\ntimestamp_branch=[\"refs/heads/main\"]\n", "want a plain branch name"},
+		"max refs":              {"[search]\nmax_refs_per_repo = 65\n", "max_refs_per_repo must be between"},
+		"zero workers":          {"[server.hooks]\nworkers = 0\n", "workers must be at least 1"},
+		"bad duration":          {"[repos]\nmirror_cadence = \"soon\"\n", `duration "soon"`},
+		"zero cadence":          {"[repos]\nmirror_cadence = \"0\"\n", "mirror_cadence must be greater than 0"},
+		"bad size":              {"[cache]\narchive_max = \"2GB\"\n", `unknown unit "GB"`},
+		"invalid toml (README)": {"[server.ssh]\nhost=127.0.0.1\n", "expected newline"},
 	}
-	for name, src := range cases {
-		if _, err := Parse([]byte(src), filepath.Join(base(), "c.toml")); err == nil {
-			t.Errorf("%s: want error", name)
+	for name, c := range cases {
+		_, err := Parse([]byte(c.src), filepath.Join(base(), "c.toml"))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, want one containing %q", name, err, c.want)
 		}
 	}
 }

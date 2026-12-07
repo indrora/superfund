@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -33,25 +34,32 @@ func ParseDuration(s string) (Duration, error) {
 	if strings.ContainsAny(s, "+-") {
 		return 0, fmt.Errorf("duration %q: signs are not allowed", s)
 	}
+	// A time.Duration tops out near 292 years. Past that the arithmetic below
+	// would wrap around (to a negative, or worse a plausible positive value),
+	// so out-of-range values are refused before they're computed.
+	const day = 24 * time.Hour
+	tooLarge := fmt.Errorf("duration %q is too large (at most %dd)", s, math.MaxInt64/int64(day))
 	var total time.Duration
 	rest := s
 	if m := dayRe.FindStringSubmatch(s); m != nil {
-		days, err := strconv.ParseInt(m[1], 10, 32)
-		if err != nil {
-			return 0, fmt.Errorf("duration %q: %w", s, err)
+		// m[1] is all digits, so the only possible error is ErrRange.
+		days, err := strconv.ParseInt(m[1], 10, 64)
+		if err != nil || days > math.MaxInt64/int64(day) {
+			return 0, tooLarge
 		}
-		total = time.Duration(days) * 24 * time.Hour
+		total = time.Duration(days) * day
 		rest = m[2]
 	}
 	if rest != "" {
+		// time.ParseDuration reports its own overflow; only the sum is left.
 		d, err := time.ParseDuration(rest)
 		if err != nil {
 			return 0, fmt.Errorf("duration %q: %w", s, err)
 		}
+		if d > math.MaxInt64-total {
+			return 0, tooLarge
+		}
 		total += d
-	}
-	if total < 0 {
-		return 0, fmt.Errorf("duration %q is negative", s)
 	}
 	return Duration(total), nil
 }
