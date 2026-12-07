@@ -510,4 +510,15 @@ func (m *Manager) dropCache(name string) {
 	if err := m.st.DropPrefix(store.PrefixRepoCache(name)...); err != nil {
 		m.log.Warn("could not drop repo cache", "repo", name, "err", err)
 	}
+	// Built archives (§5: cache/archives/<name>/) are keyed by content, but
+	// a deleted or renamed repo's shouldn't linger on disk.
+	if err := os.RemoveAll(m.ArchiveDir(name)); err != nil {
+		m.log.Warn("could not drop archive cache", "repo", name, "err", err)
+	}
 }
+
+// ArchiveCacheDir is where built snapshots and bundles are kept.
+func (m *Manager) ArchiveCacheDir() string { return filepath.Join(m.root, "cache", "archives") }
+
+// ArchiveDir is one repo's directory in the archive cache.
+func (m *Manager) ArchiveDir(name string) string { return filepath.Join(m.ArchiveCacheDir(), name) }
