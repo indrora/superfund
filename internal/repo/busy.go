@@ -1,0 +1,80 @@
+package repo
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// ErrInUse means a repo directory couldn't be moved because something still
+// has its files open (Windows only: there a directory can't be renamed while
+// a file under it is open). Nothing was changed; the caller can try again.
+var ErrInUse = errors.New("repository is in use; try again")
+
+// DefaultBusyWait is how long a delete, rename or removal waits for open
+// readers of the repo (a clone, an index build, a web page) to finish before
+// it gives up with ErrInUse. It is bounded so a slow clone can't hold a push
+// (which keeps the repo lock while it waits) or functl forever.
+const DefaultBusyWait = 10 * time.Second
+
+// Retry delays while waiting: start short, since most readers (web pages)
+// finish in milliseconds, and cap so a long wait doesn't spin.
+const (
+	busyFirstDelay = 10 * time.Millisecond
+	busyMaxDelay   = 250 * time.Millisecond
+)
+
+// draining counts, per repo name, moves waiting for its readers to close.
+// OpenRead refuses a draining repo, so a stream of new readers (a busy web
+// page, a CI fetching in a loop) can't keep the directory open forever.
+type draining struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (d *draining) start(name string) (done func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.n == nil {
+		d.n = make(map[string]int)
+	}
+	d.n[name]++
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.n[name]--; d.n[name] <= 0 {
+			delete(d.n, name)
+		}
+	}
+}
+
+func (d *draining) active(name string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.n[name] > 0
+}
+
+// renameDir renames the directory of repo name from src to dst. If open
+// files block that (m.busy says so), it stops new OpenRead calls for name
+// and retries until the readers have closed, for at most m.busyWait, then
+// returns an error wrapping ErrInUse. name may be "" when nothing reads src
+// (a trash entry).
+func (m *Manager) renameDir(name, src, dst string) error {
+	err := m.rename(src, dst)
+	if err == nil || !m.busy(err) {
+		return err
+	}
+	if name != "" {
+		defer m.drain.start(name)()
+	}
+	deadline := time.Now().Add(m.busyWait)
+	for delay := busyFirstDelay; time.Now().Before(deadline); delay = min(delay*2, busyMaxDelay) {
+		time.Sleep(min(delay, max(time.Until(deadline), 0)))
+		if err = m.rename(src, dst); err == nil || !m.busy(err) {
+			return err
+		}
+	}
+	m.log.Warn("repository still in use; gave up moving it", "repo", name, "waited", m.busyWait, "err", err)
+	return fmt.Errorf("%w (%v)", ErrInUse, err)
+}
