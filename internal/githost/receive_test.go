@@ -20,6 +20,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/format/pktline"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage/memory"
 
 	"github.com/indrora/superfund/internal/events"
@@ -506,5 +507,35 @@ func TestPushAuthorization(t *testing.T) {
 	p.id = user
 	if out := p.push(update, next); !strings.Contains(out, "ok refs/heads/main") {
 		t.Errorf("unlocked: %q", out)
+	}
+}
+
+// brokenRefs is a ref storer whose refs can't be listed.
+type brokenRefs struct{ storer.ReferenceStorer }
+
+func (brokenRefs) IterReferences() (storer.ReferenceIter, error) {
+	return nil, errors.New("disk on fire")
+}
+
+// TestDeleteIfEmptyUnreadableRefs: when the refs can't be re-read after the
+// default branch was deleted, the repository stays (unreadable must never
+// mean empty) and the error comes back, so the pusher hears why rather than
+// getting neither "Deleted" nor the kept message.
+func TestDeleteIfEmptyUnreadableRefs(t *testing.T) {
+	p := newPusher(t)
+	c := p.commit("", "a.txt")
+	p.push([]command{{plumbing.ZeroHash, c[0], "refs/heads/main"}}, c)
+
+	unlock := p.repos.Lock("proj")
+	entry, err := p.svc.deleteIfEmptyLocked("proj", brokenRefs{}, p.id)
+	unlock()
+	if entry != nil || err == nil {
+		t.Fatalf("entry=%v err=%v, want nil entry and an error", entry, err)
+	}
+	if msg := keptMessage("proj", err); !strings.Contains(msg, "internal error") || strings.Contains(msg, "disk on fire") {
+		t.Errorf("kept message: %q", msg)
+	}
+	if _, err := p.repos.Get("proj"); err != nil {
+		t.Fatalf("repository was deleted: %v", err)
 	}
 }

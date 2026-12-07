@@ -527,12 +527,15 @@ can restore it.`, head.Short(), others, head.Short(), head.Short())
 // default branch, if no branch or tag is left; the caller holds the repo
 // lock. It re-reads the refs under that lock, since a concurrent push may
 // have added one since step 3. It returns a nil entry if the repository
-// stays, with the error if it stays only because trashing it failed.
+// stays, with the error if it stays only because its refs couldn't be read
+// or trashing it failed; either way the pusher is told (keptMessage).
 func (s *Service) deleteIfEmptyLocked(name string, st storer.ReferenceStorer, id Identity) (*repo.TrashEntry, error) {
 	left, err := refsAfter(st, nil, nil)
 	if err != nil {
+		// Unreadable refs must never pass for "none left", so the repo
+		// stays; but the default branch is already gone, so say why.
 		s.Log.Warn("could not list refs after deleting the default branch", "repo", name, "err", err)
-		return nil, nil
+		return nil, err
 	}
 	if len(left) > 0 {
 		return nil, nil // fixHEAD picks a new default branch
