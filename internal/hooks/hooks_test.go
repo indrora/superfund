@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"charm.land/log/v2"
+	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -535,4 +536,41 @@ func TestDroppedPushIsRecorded(t *testing.T) {
 		}
 	case <-time.After(200 * time.Millisecond):
 	}
+}
+
+// TestRepoMovableWhileHookRuns: a running hook doesn't keep the repository's
+// files open, so on Windows the repo can be renamed (or deleted) while the
+// hook is still going, instead of failing with ErrInUse after the busy wait.
+// Elsewhere open files never block a move; the test still runs there.
+func TestRepoMovableWhileHookRuns(t *testing.T) {
+	f := newFixture(t)
+	f.repos.SetBusyWait(500 * time.Millisecond)
+	// The hook marks its checkout once it is running, then sleeps.
+	body := pick("@echo off\r\necho x> running.flag\r\nping -n 60 127.0.0.1 >nul\r\n",
+		"#!/bin/sh\ntouch running.flag\nsleep 60\n")
+	sha := f.commit("busy", "main", hookFiles(body))
+	// Pack the objects: snapshots keep pack files (not loose objects) open.
+	r, err := f.repos.Open("busy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RepackObjects(&git.RepackConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	f.push("busy", "main", sha)
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if m, _ := filepath.Glob(filepath.Join(f.repos.TmpDir(), "hook-*", "running.flag")); len(m) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("hook never started")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := f.repos.Rename("busy", "moved"); err != nil {
+		t.Fatalf("rename while the hook runs: %v", err)
+	}
+	f.stop()
 }
