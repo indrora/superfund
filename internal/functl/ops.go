@@ -228,7 +228,11 @@ func status(c *call) error {
 	row("keys", fmt.Sprintf("%d push, %d admin (keyfile %s)", c.b.Keys.Set().Len(), c.b.Admins().Len(), c.b.Keys.Path()))
 	row("mirrors", mirrorStatus(c.b))
 	row("search index", searchStatus(c.b))
-	row("hooks", fmt.Sprintf("run_hooks=%v timeout=%s workers=%d", cfg.Server.Hooks.RunHooks, cfg.Server.Hooks.Timeout, cfg.Server.Hooks.Workers))
+	hooks := fmt.Sprintf("run_hooks=%v timeout=%s workers=%d", cfg.Server.Hooks.RunHooks, cfg.Server.Hooks.Timeout, cfg.Server.Hooks.Workers)
+	if c.b.Hooks != nil {
+		hooks += fmt.Sprintf(" queued=%d", c.b.Hooks.QueueDepth())
+	}
+	row("hooks", hooks)
 	row("event retention", retention)
 	return tw.Flush()
 }

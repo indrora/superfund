@@ -44,6 +44,8 @@ type Backend struct {
 	Search Indexer
 	// Mirrors syncs mirrors, for functl mirror and status; nil if unavailable.
 	Mirrors Mirrorer
+	// Hooks runs post-push hooks; only its queue depth is shown. May be nil.
+	Hooks interface{ QueueDepth() int }
 }
 
 // Functl runs admin commands.

@@ -22,6 +22,7 @@ import (
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/functl"
 	"github.com/indrora/superfund/internal/githost"
+	"github.com/indrora/superfund/internal/hooks"
 	"github.com/indrora/superfund/internal/keys"
 	"github.com/indrora/superfund/internal/mirror"
 	"github.com/indrora/superfund/internal/repo"
@@ -53,6 +54,7 @@ type App struct {
 	Web     *web.Server
 	Search  *search.Service
 	Mirrors *mirror.Service
+	Hooks   *hooks.Service
 	Functl  *functl.Functl
 
 	started time.Time
@@ -132,6 +134,16 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 	if err != nil {
 		return nil, err
 	}
+	// Fails startup if hooks.user can't be honored (§9.4).
+	a.Hooks, err = hooks.New(hooks.Options{
+		Repos:  a.Repos,
+		Bus:    a.Bus,
+		Config: a.Config,
+		Log:    logger.WithPrefix("hooks"),
+	})
+	if err != nil {
+		return nil, err
+	}
 	a.Functl = functl.New(functl.Backend{
 		Repos:   a.Repos,
 		Keys:    a.Keys,
@@ -145,6 +157,7 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 		Log:     logger.WithPrefix("functl"),
 		Search:  a.Search,
 		Mirrors: a.Mirrors,
+		Hooks:   a.Hooks,
 	})
 	a.SSH, err = sshd.New(sshd.Options{
 		Git:    a.Git,
@@ -270,6 +283,7 @@ func (a *App) Run(ctx context.Context) error {
 	a.goLoop(func() { a.Store.RunGC(ctx, gcInterval) })
 	a.goLoop(func() { a.Search.Run(ctx) })
 	a.goLoop(func() { a.Mirrors.Run(ctx) })
+	a.goLoop(func() { a.Hooks.Run(ctx) })
 	a.goLoop(func() { a.purgeLoop(ctx) })
 
 	<-ctx.Done()
