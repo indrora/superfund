@@ -1,0 +1,9 @@
+{{define "content"}}
+{{template "repohead" .}}
+<div class="box blank">
+  <h2>This repository is empty</h2>
+  <p>Push something to it:</p>
+  <pre class="cmd">git remote add superfund {{.SSHURL}}
+git push superfund main</pre>
+</div>
+{{end}}

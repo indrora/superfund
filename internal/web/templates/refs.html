@@ -1,0 +1,31 @@
+{{define "content"}}
+{{template "repohead" .}}
+<h2 class="section">Branches</h2>
+<div class="box">
+<table class="list">
+  <tbody>
+  {{range .Branches}}
+  <tr>
+    <td class="name"><a href="/repo/{{$.Repo.Name}}/tree?h={{query .Name}}">{{.Name}}</a>{{if .Head}} <span class="badge">default</span>{{end}}</td>
+    <td class="msg"><a href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{.Subject}}</a></td>
+    <td class="right muted when">{{template "time" .When}}</td>
+  </tr>
+  {{else}}<tr><td class="blank">No branches.</td></tr>{{end}}
+  </tbody>
+</table>
+</div>
+<h2 class="section">Tags</h2>
+<div class="box">
+<table class="list">
+  <tbody>
+  {{range .Tags}}
+  <tr>
+    <td class="name"><a href="/repo/{{$.Repo.Name}}/tree?h={{query .Name}}">{{.Name}}</a></td>
+    <td class="msg"><a href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{.Subject}}</a></td>
+    <td class="right muted when">{{template "time" .When}}</td>
+  </tr>
+  {{else}}<tr><td class="blank">No tags.</td></tr>{{end}}
+  </tbody>
+</table>
+</div>
+{{end}}

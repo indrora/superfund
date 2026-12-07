@@ -1,0 +1,49 @@
+{{define "content"}}
+{{template "repohead" .}}
+<div class="box commit">
+  <header>
+    <h2>{{.Subject}}</h2>
+    {{with .Body}}<pre class="body">{{.}}</pre>{{end}}
+  </header>
+  <dl class="meta">
+    <dt>Author</dt><dd><span title="{{.Commit.Author.Email}}">{{.Commit.Author.Name}}</span> · {{template "time" .Commit.Author.When}}</dd>
+    {{if ne .Commit.Author.Email .Commit.Committer.Email}}<dt>Committer</dt><dd><span title="{{.Commit.Committer.Email}}">{{.Commit.Committer.Name}}</span> · {{template "time" .Commit.Committer.When}}</dd>{{end}}
+    <dt>Commit</dt><dd><code>{{.Commit.Hash}}</code> · <a href="/repo/{{.Repo.Name}}/tree?h={{.Commit.Hash}}">Browse files</a></dd>
+    {{if .Parents}}<dt>{{if gt (len .Parents) 1}}Parents{{else}}Parent{{end}}</dt><dd>{{range .Parents}}<a class="hash" href="/repo/{{$.Repo.Name}}/commit/{{.}}">{{short .}}</a> {{end}}</dd>{{end}}
+  </dl>
+</div>
+
+<p class="diffstat">{{plural .Stats.Files "file" "files"}} changed,
+  <span class="add">{{.Stats.Adds}} additions</span>,
+  <span class="del">{{.Stats.Dels}} deletions</span>
+  {{if gt (len .Parents) 1}}<span class="muted">(against the first parent)</span>{{end}}</p>
+
+{{if gt (len .Files) 1}}
+<ol class="box filelist">
+  {{range $i, $f := .Files}}<li><a href="#f{{$i}}">{{$f.Name}}</a> <span class="add">+{{$f.Adds}}</span> <span class="del">-{{$f.Dels}}</span></li>{{end}}
+</ol>
+{{end}}
+
+{{range $i, $f := .Files}}
+<section class="box file" id="f{{$i}}">
+  <header class="filehead">
+    <span class="status {{$f.Status}}">{{$f.Status}}</span>
+    <strong>{{$f.Name}}</strong>
+    <span class="spacer"></span>
+    <span class="add">+{{$f.Adds}}</span> <span class="del">-{{$f.Dels}}</span>
+    {{if $f.To}}<a class="button small" href="/repo/{{$.Repo.Name}}/blob/{{pathq $f.To}}?h={{$.Commit.Hash}}">View</a>{{end}}
+  </header>
+  {{if $f.Binary}}<p class="blank">Binary file.</p>
+  {{else if $f.Omitted}}<p class="blank">Diff too large to show. <a href="/repo/{{$.Repo.Name}}/blob/{{pathq $f.To}}?h={{$.Commit.Hash}}">View the file</a>.</p>
+  {{else if not $f.Lines}}<p class="blank">No content changes.</p>
+  {{else}}
+  <table class="diff">
+    {{range $f.Lines}}
+    {{if eq .Kind '@'}}<tr class="hunk"><td class="ln"></td><td class="ln"></td><td>{{.Text}}</td></tr>
+    {{else}}<tr class="{{diffClass .Kind}}"><td class="ln">{{lineNo .Old}}</td><td class="ln">{{lineNo .New}}</td><td><span class="sign">{{diffSign .Kind}}</span>{{.Text}}</td></tr>{{end}}
+    {{end}}
+  </table>
+  {{end}}
+</section>
+{{end}}
+{{end}}

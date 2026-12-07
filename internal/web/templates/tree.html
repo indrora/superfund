@@ -1,0 +1,40 @@
+{{define "content"}}
+{{template "repohead" .}}
+<div class="toolbar">
+  {{template "refpicker" .}}
+  {{if .Path}}{{template "crumbs" .}}{{end}}
+  <span class="spacer"></span>
+  <a class="button" href="{{.URL "commits" .Path}}">History</a>
+  {{template "clone" .}}
+</div>
+<div class="box">
+  {{template "commitbar" .}}
+  <table class="list tree">
+    <tbody>
+    {{if .Path}}<tr><td class="icon"></td><td colspan="3"><a href="{{.URL "tree" (dirOfPath .Path)}}">..</a></td></tr>{{end}}
+    {{range .Entries}}
+    <tr>
+      <td class="icon">{{if .Dir}}<span class="i-dir" title="Directory"></span>{{else if .Submodule}}<span class="i-sub" title="Submodule"></span>{{else}}<span class="i-file" title="File"></span>{{end}}</td>
+      <td class="name">
+        {{- if .Dir}}<a href="{{$.URL "tree" .Path}}">{{.Name}}</a>
+        {{- else if .Submodule}}<span title="Submodule at {{.Hash}}">{{.Name}} @ {{short .Hash.String}}</span>
+        {{- else}}<a href="{{$.URL "blob" .Path}}">{{.Name}}</a>{{if .Symlink}} <span class="muted">→ symlink</span>{{end}}{{end}}</td>
+      <td class="msg">{{with .Last}}<a href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{.Subject}}</a>{{end}}</td>
+      <td class="right muted when">{{with .Last}}{{template "time" .When}}{{end}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{if .Readme}}
+<article class="box readme">
+  <header><span class="i-file"></span> {{.ReadmeName}}</header>
+  <div class="markdown">{{.Readme}}</div>
+</article>
+{{else if .ReadmePlain}}
+<article class="box readme">
+  <header><span class="i-file"></span> {{.ReadmeName}}</header>
+  <pre class="plain">{{.ReadmePlain}}</pre>
+</article>
+{{end}}
+{{end}}

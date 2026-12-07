@@ -1,0 +1,21 @@
+{{define "content"}}
+{{if .Repo.Name}}{{template "repohead" .}}{{else}}<h1 class="pagetitle">Log</h1>{{end}}
+<div class="box">
+<table class="list events">
+  <tbody>
+  {{range .Rows}}
+  <tr>
+    <td class="when muted">{{template "time" .Time}}</td>
+    <td><span class="badge ev">{{.Type}}</span></td>
+    {{if .ShowRepo}}<td class="name"><a href="/repo/{{.Repo}}/log">{{.Repo}}</a></td>{{else if not $.Repo.Name}}<td></td>{{end}}
+    <td class="msg">{{.Text}}</td>
+    <td class="who muted"><span{{with .Actor.Fingerprint}} title="{{.}}"{{end}}>{{.Actor.Name}}</span>{{if .ShowAddr}} <span class="addr">{{.Actor.RemoteAddr}}</span>{{end}}</td>
+  </tr>
+  {{else}}
+  <tr><td class="blank">Nothing has happened yet.</td></tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+{{if .Next}}<nav class="pager"><a class="button" href="?before={{.Next}}">Older →</a></nav>{{end}}
+{{end}}

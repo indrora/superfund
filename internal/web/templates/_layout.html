@@ -1,0 +1,31 @@
+{{define "layout" -}}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}}</title>
+<link rel="stylesheet" href="/static/vendor/open-props.min.css">
+<link rel="stylesheet" href="/static/chroma.css">
+<link rel="stylesheet" href="/static/style.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/">{{.Site}}</a>
+    <nav>
+      <a href="/"{{if eq .Nav "repos"}} aria-current="page"{{end}}>Repositories</a>
+      <a href="/log"{{if eq .Nav "log"}} aria-current="page"{{end}}>Log</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+{{template "content" .}}
+</main>
+<footer class="wrap">Superfund · read-only · push over SSH</footer>
+</body>
+</html>
+{{- end}}
+
+{{define "time"}}<sf-time datetime="{{iso .}}">{{date .}}</sf-time>{{end}}

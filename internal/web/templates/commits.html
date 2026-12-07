@@ -1,0 +1,28 @@
+{{define "content"}}
+{{template "repohead" .}}
+<div class="toolbar">
+  {{template "refpicker" .}}
+  {{if .Path}}<span class="muted">History of</span> {{template "crumbs" .}}{{end}}
+</div>
+<div class="box">
+<table class="list commits">
+  <tbody>
+  {{range .Commits}}
+  <tr>
+    <td class="msg"><a href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{subject .Message}}</a></td>
+    <td class="who muted" title="{{.Author.Email}}">{{.Author.Name}}</td>
+    <td class="right muted when">{{template "time" .Author.When}}</td>
+    <td class="right"><a class="hash" href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{short .Hash.String}}</a></td>
+    <td class="right"><a class="button small" title="Browse the tree at this commit" href="/repo/{{$.Repo.Name}}/tree?h={{.Hash}}">Browse</a></td>
+  </tr>
+  {{else}}
+  <tr><td class="blank">No commits.</td></tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+<nav class="pager">
+  {{if gt .Page 1}}<a class="button" href="{{.PageURL (add .Page -1)}}">← Newer</a>{{end}}
+  {{if .More}}<a class="button" href="{{.PageURL (add .Page 1)}}">Older →</a>{{end}}
+</nav>
+{{end}}

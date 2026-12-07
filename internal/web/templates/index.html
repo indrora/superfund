@@ -1,0 +1,25 @@
+{{define "content"}}
+<h1 class="pagetitle">Repositories</h1>
+{{if .Repos}}
+<table class="list repos">
+  <thead><tr><th>Name</th><th>Description</th><th class="right">Last change</th></tr></thead>
+  <tbody>
+  {{range .Repos}}
+  <tr>
+    <td class="name"><a href="/repo/{{.Name}}">{{.Name}}</a>
+      {{- if .Mirror}} <span class="badge">mirror</span>{{end}}
+      {{- if .Locked}} <span class="badge warn">locked</span>{{end}}
+      {{- if .Empty}} <span class="badge">empty</span>{{end}}</td>
+    <td class="muted">{{.Description}}</td>
+    <td class="right muted">{{template "time" .Last}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<div class="box blank">
+  <p>Nothing here yet.</p>
+  <p class="muted">Push to <code>ssh://…/repo/NAME.git</code> to create a repository.</p>
+</div>
+{{end}}
+{{end}}

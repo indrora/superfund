@@ -1,0 +1,654 @@
+package web
+
+import (
+	"errors"
+	"html/template"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/names"
+	"github.com/indrora/superfund/internal/render"
+	"github.com/indrora/superfund/internal/repo"
+)
+
+// maxRefPicker is how many branches and tags the ref picker lists each.
+const maxRefPicker = 30
+
+// --- index -----------------------------------------------------------------
+
+type indexRow struct {
+	Name, Description string
+	Mirror, Locked    bool
+	Last              time.Time
+	Empty             bool
+}
+
+type indexPage struct {
+	base
+	Repos []indexRow
+}
+
+// index lists public repos, most recently changed first. Unlisted repos
+// stay off it (§2).
+func (s *Server) index(c *gin.Context) {
+	metas, err := s.opts.Repos.List()
+	if err != nil {
+		s.serverError(c, err)
+		return
+	}
+	rows := make([]indexRow, 0, len(metas))
+	for _, m := range metas {
+		if m.Visibility == repo.Unlisted {
+			continue
+		}
+		row := indexRow{Name: m.Name, Description: m.Description, Mirror: m.Mirror, Locked: m.Locked, Last: m.Created, Empty: true}
+		if r, err := s.opts.Repos.Open(m.Name); err == nil {
+			if rv, err := resolveRev(r, ""); err == nil {
+				row.Last, row.Empty = rv.Commit.Committer.When, false
+			}
+		}
+		rows = append(rows, row)
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Last.After(rows[j].Last) })
+	s.render(c, http.StatusOK, "index", indexPage{base: s.base("", "repos"), Repos: rows})
+}
+
+// --- per-repo pages ----------------------------------------------------------
+
+// repoPage is the common data of every page under /repo/NAME.
+type repoPage struct {
+	base
+	Repo     repo.Meta
+	Tab      string // code, commits, refs, log
+	Rev      *rev   // nil for an empty repo
+	Path     string // current path in the tree, "" for root
+	Crumbs   []crumb
+	HTTPURL  string
+	SSHURL   string
+	Branches []refInfo
+	Tags     []refInfo
+	View     string // tree, blob, commits: where the ref picker should link
+}
+
+type crumb struct{ Name, Path string }
+
+// Q is the "?h=..." suffix that keeps links on the current revision.
+func (p repoPage) Q() string {
+	if p.Rev == nil || p.Rev.Query == "" {
+		return ""
+	}
+	return "?h=" + url.QueryEscape(p.Rev.Query)
+}
+
+// URL builds /repo/NAME/<view>/<path> on the current revision.
+func (p repoPage) URL(view, fpath string) string {
+	u := "/repo/" + p.Repo.Name + "/" + view
+	if fpath != "" {
+		u += "/" + escapePath(fpath)
+	}
+	return u + p.Q()
+}
+
+// With is URL plus one more query parameter (already encoded, "k=v").
+func (p repoPage) With(view, fpath, param string) string {
+	u := p.URL(view, fpath)
+	if strings.Contains(u, "?") {
+		return u + "&" + param
+	}
+	return u + "?" + param
+}
+
+// PickURL is the URL for the same view at another ref (the ref picker).
+func (p repoPage) PickURL(ref string) string {
+	view := p.View
+	if view == "" {
+		view = "tree"
+	}
+	u := "/repo/" + p.Repo.Name + "/" + view
+	if p.Path != "" {
+		u += "/" + escapePath(p.Path)
+	}
+	return u + "?h=" + url.QueryEscape(ref)
+}
+
+// openRepo loads meta, the git repo and the revision for a repo page. It
+// writes the error page itself and returns ok=false on failure. An empty
+// repo gives Rev == nil and ok=true.
+func (s *Server) openRepo(c *gin.Context, name, tab string) (*repoPage, *git.Repository, bool) {
+	if err := names.Validate(name); err != nil {
+		s.notFound(c, "No such repository.")
+		return nil, nil, false
+	}
+	meta, err := s.opts.Repos.Get(name)
+	if errors.Is(err, repo.ErrNotFound) {
+		s.notFound(c, "No such repository.")
+		return nil, nil, false
+	} else if err != nil {
+		s.serverError(c, err)
+		return nil, nil, false
+	}
+	r, err := s.opts.Repos.Open(name)
+	if err != nil {
+		s.serverError(c, err)
+		return nil, nil, false
+	}
+	p := &repoPage{base: s.base(name, "repos"), Repo: meta, Tab: tab}
+	p.HTTPURL, p.SSHURL = s.cloneURLs(c, name)
+
+	h := c.Query("h")
+	if id := c.Query("id"); id != "" {
+		h = id // cgit's ?id= names a commit; treat it the same
+	}
+	rv, err := resolveRev(r, h)
+	switch {
+	case errors.Is(err, errEmptyRepo):
+	case err != nil:
+		s.notFound(c, "No such branch, tag or commit: "+h)
+		return nil, nil, false
+	default:
+		p.Rev = rv
+	}
+	if p.Rev != nil {
+		if b, t, err := listRefs(r); err == nil {
+			p.Branches, p.Tags = b[:min(len(b), maxRefPicker)], t[:min(len(t), maxRefPicker)]
+		}
+	}
+	return p, r, true
+}
+
+func (p *repoPage) setPath(fpath string) {
+	p.Path = fpath
+	p.Crumbs = nil
+	if fpath == "" {
+		return
+	}
+	acc := ""
+	for part := range strings.SplitSeq(fpath, "/") {
+		acc = path.Join(acc, part)
+		p.Crumbs = append(p.Crumbs, crumb{Name: part, Path: acc})
+	}
+}
+
+// --- summary / tree ----------------------------------------------------------
+
+type treePage struct {
+	repoPage
+	Entries     []treeEntry
+	Latest      *object.Commit
+	Readme      template.HTML
+	ReadmeName  string
+	ReadmePlain string // non-Markdown READMEs are shown preformatted
+}
+
+func (s *Server) summary(c *gin.Context, name string) {
+	s.treeView(c, name, "", true)
+}
+
+func (s *Server) tree(c *gin.Context, name, p string) {
+	s.treeView(c, name, p, false)
+}
+
+func (s *Server) treeView(c *gin.Context, name, rawPath string, summary bool) {
+	page, r, ok := s.openRepo(c, name, "code")
+	if !ok {
+		return
+	}
+	fpath, valid := cleanPath(rawPath)
+	if !valid {
+		s.notFound(c, "No such path.")
+		return
+	}
+	page.View = "tree"
+	page.setPath(fpath)
+	data := treePage{repoPage: *page}
+	if summary {
+		data.Title = name
+		if page.Repo.Description != "" {
+			data.Title += ": " + page.Repo.Description
+		}
+		data.Title += " · " + page.Site
+	} else {
+		data.Title = fpath + " · " + name + " · " + page.Site
+	}
+	if page.Rev == nil {
+		s.render(c, http.StatusOK, "empty", data)
+		return
+	}
+	commit := page.Rev.Commit
+	if !isDir(commit, fpath) {
+		// A file: show it in the blob view instead.
+		c.Redirect(http.StatusFound, page.URL("blob", fpath))
+		return
+	}
+	entries, err := listTree(commit, fpath)
+	if errors.Is(err, errNoPath) {
+		s.notFound(c, "No such path at "+page.Rev.Name+".")
+		return
+	} else if err != nil {
+		s.serverError(c, err)
+		return
+	}
+	entryNames := make([]string, len(entries))
+	for i, e := range entries {
+		entryNames[i] = e.Name
+	}
+	last := s.lastChanges(c.Request.Context(), name, commit, fpath, entryNames)
+	for i := range entries {
+		entries[i].Last = last[entries[i].Name]
+	}
+	data.Entries = entries
+	data.Latest = commit
+	if fpath != "" {
+		// The newest commit touching this directory, for the header bar.
+		if cs, _, err := commitPage(r, commit, fpath, 0); err == nil && len(cs) > 0 {
+			data.Latest = cs[0]
+		}
+	}
+	s.findReadme(&data, commit, fpath)
+	s.render(c, http.StatusOK, "tree", data)
+}
+
+// findReadme renders the directory's README, if there is one.
+func (s *Server) findReadme(data *treePage, commit *object.Commit, dir string) {
+	var best *treeEntry
+	rank := func(n string) int {
+		l := strings.ToLower(n)
+		switch {
+		case l == "readme.md" || l == "readme.markdown":
+			return 3
+		case l == "readme":
+			return 2
+		case strings.HasPrefix(l, "readme."):
+			return 1
+		}
+		return 0
+	}
+	for i := range data.Entries {
+		e := &data.Entries[i]
+		if e.Dir || e.Submodule || e.Symlink || rank(e.Name) == 0 {
+			continue
+		}
+		if best == nil || rank(e.Name) > rank(best.Name) {
+			best = e
+		}
+	}
+	if best == nil || best.Size > maxBlobView {
+		return
+	}
+	content, _, _, err := readBlob(commit, best.Path, maxBlobView)
+	if err != nil || content == nil || render.IsBinary(content) {
+		return
+	}
+	data.ReadmeName = best.Name
+	if render.IsMarkdown(best.Name) {
+		data.Readme = render.Markdown(content, dir, data.linkResolver())
+	} else {
+		data.ReadmePlain = string(content)
+	}
+}
+
+// linkResolver points Markdown links at the blob view and images at raw,
+// on the current revision.
+func (p repoPage) linkResolver() render.LinkResolver {
+	return func(target string, image bool) string {
+		if image {
+			return p.URL("raw", target)
+		}
+		if target == "" {
+			return p.URL("tree", "")
+		}
+		return p.URL("blob", target)
+	}
+}
+
+// --- blob / raw --------------------------------------------------------------
+
+type blobPage struct {
+	repoPage
+	Name     string
+	Size     int64
+	Lines    int
+	Language string
+	Binary   bool
+	TooBig   bool
+	Image    bool
+	Markdown bool
+	Plain    bool // ?plain=1: show Markdown as source
+	Code     template.HTML
+	Rendered template.HTML
+}
+
+// imageTypes are the image formats the blob view shows inline and raw
+// serves as images. SVG is left out on purpose: it can carry script.
+var imageTypes = map[string]string{
+	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+	".gif": "image/gif", ".webp": "image/webp", ".ico": "image/x-icon", ".bmp": "image/bmp",
+}
+
+func (s *Server) blob(c *gin.Context, name, rawPath string) {
+	page, _, ok := s.openRepo(c, name, "code")
+	if !ok {
+		return
+	}
+	fpath, valid := cleanPath(rawPath)
+	if !valid || page.Rev == nil {
+		s.notFound(c, "No such file.")
+		return
+	}
+	page.View = "blob"
+	page.setPath(fpath)
+	commit := page.Rev.Commit
+	if isDir(commit, fpath) {
+		c.Redirect(http.StatusFound, page.URL("tree", fpath))
+		return
+	}
+	content, size, _, err := readBlob(commit, fpath, maxBlobView)
+	if errors.Is(err, errNoPath) {
+		s.notFound(c, "No such file at "+page.Rev.Name+".")
+		return
+	} else if err != nil {
+		s.serverError(c, err)
+		return
+	}
+	data := blobPage{repoPage: *page, Name: path.Base(fpath), Size: size}
+	data.Title = fpath + " · " + name + " · " + page.Site
+	_, data.Image = imageTypes[strings.ToLower(path.Ext(fpath))]
+	switch {
+	case data.Image:
+	case content == nil:
+		data.TooBig = true
+	case render.IsBinary(content):
+		data.Binary = true
+	default:
+		data.Lines = strings.Count(string(content), "\n")
+		if len(content) > 0 && content[len(content)-1] != '\n' {
+			data.Lines++
+		}
+		data.Language = render.Language(fpath, content)
+		data.Markdown = render.IsMarkdown(fpath)
+		data.Plain = c.Query("plain") == "1"
+		if data.Markdown && !data.Plain {
+			data.Rendered = render.Markdown(content, dirOf(fpath), data.linkResolver())
+		} else {
+			code, err := render.Highlight(fpath, content)
+			if err != nil {
+				s.serverError(c, err)
+				return
+			}
+			data.Code = code
+		}
+	}
+	s.render(c, http.StatusOK, "blob", data)
+}
+
+// raw serves a file's bytes. Text is always text/plain and only a few safe
+// image types get their real type; nothing is ever served as HTML (§14.3).
+func (s *Server) raw(c *gin.Context, name, rawPath string) {
+	if err := names.Validate(name); err != nil || !s.opts.Repos.Exists(name) {
+		c.String(http.StatusNotFound, "not found\n")
+		return
+	}
+	r, err := s.opts.Repos.Open(name)
+	if err != nil {
+		c.String(http.StatusInternalServerError, "internal server error\n")
+		return
+	}
+	fpath, valid := cleanPath(rawPath)
+	rv, err := resolveRev(r, c.Query("h"))
+	if !valid || err != nil {
+		c.String(http.StatusNotFound, "not found\n")
+		return
+	}
+	f, err := rv.Commit.File(fpath)
+	if err != nil {
+		c.String(http.StatusNotFound, "not found\n")
+		return
+	}
+	rd, err := f.Reader()
+	if err != nil {
+		c.String(http.StatusInternalServerError, "internal server error\n")
+		return
+	}
+	defer rd.Close()
+
+	h := c.Writer.Header()
+	h.Set("Content-Security-Policy", rawCSP)
+	h.Set("X-Content-Type-Options", "nosniff")
+	if rv.Query != "" && len(rv.Query) == 40 {
+		// Addressed by commit: immutable.
+		h.Set("Cache-Control", "public, max-age=86400, immutable")
+	} else {
+		h.Set("Cache-Control", "no-cache")
+	}
+
+	// Sniff the start to tell text from binary.
+	head := make([]byte, 8000)
+	n, _ := io.ReadFull(rd, head)
+	head = head[:n]
+	ct, ok := imageTypes[strings.ToLower(path.Ext(fpath))]
+	switch {
+	case ok:
+	case !render.IsBinary(head):
+		ct = "text/plain; charset=utf-8"
+	default:
+		ct = "application/octet-stream"
+		h.Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(path.Base(fpath)))
+	}
+	h.Set("Content-Type", ct)
+	h.Set("Content-Length", strconv.FormatInt(f.Size, 10))
+	c.Status(http.StatusOK)
+	if c.Request.Method == http.MethodHead {
+		return
+	}
+	if _, err := c.Writer.Write(head); err != nil {
+		return
+	}
+	_, _ = io.Copy(c.Writer, rd)
+}
+
+// --- commits / commit ----------------------------------------------------------
+
+type commitsPage struct {
+	repoPage
+	Commits []*object.Commit
+	Page    int
+	More    bool
+}
+
+// PageURL links to another page of the same history.
+func (p commitsPage) PageURL(n int) string {
+	if n <= 1 {
+		return p.URL("commits", p.Path)
+	}
+	return p.With("commits", p.Path, "page="+strconv.Itoa(n))
+}
+
+func (s *Server) commits(c *gin.Context, name, rawPath string) {
+	page, r, ok := s.openRepo(c, name, "commits")
+	if !ok {
+		return
+	}
+	fpath, valid := cleanPath(rawPath)
+	if !valid {
+		s.notFound(c, "No such path.")
+		return
+	}
+	page.View = "commits"
+	page.setPath(fpath)
+	data := commitsPage{repoPage: *page, Page: 1}
+	data.Title = "Commits · " + name + " · " + page.Site
+	if page.Rev == nil {
+		s.render(c, http.StatusOK, "empty", treePage{repoPage: *page})
+		return
+	}
+	if n, err := strconv.Atoi(c.Query("page")); err == nil && n > 1 {
+		data.Page = n
+	}
+	skip := (data.Page - 1) * commitsPerPage
+	if skip > maxCommitsSkip {
+		s.notFound(c, "That page is too far back; browse from an older commit instead.")
+		return
+	}
+	cs, more, err := commitPage(r, page.Rev.Commit, fpath, skip)
+	if err != nil {
+		s.serverError(c, err)
+		return
+	}
+	data.Commits, data.More = cs, more
+	s.render(c, http.StatusOK, "commits", data)
+}
+
+type commitView struct {
+	repoPage
+	Commit  *object.Commit
+	Subject string
+	Body    string
+	Parents []string
+	Files   []render.FileDiff
+	Stats   render.DiffStats
+}
+
+func (s *Server) commit(c *gin.Context, name, sha string) {
+	sha = strings.ToLower(strings.Trim(sha, "/"))
+	page, r, ok := s.openRepo(c, name, "commits")
+	if !ok {
+		return
+	}
+	rv, err := resolveRev(r, sha)
+	if err != nil || !isHex(sha) {
+		s.notFound(c, "No such commit.")
+		return
+	}
+	commit := rv.Commit
+	if len(sha) < 40 {
+		c.Redirect(http.StatusFound, "/repo/"+name+"/commit/"+commit.Hash.String())
+		return
+	}
+	// Browse links from a commit page stay on that commit.
+	page.Rev = rv
+	data := commitView{repoPage: *page, Commit: commit, Subject: subject(commit.Message), Body: body(commit.Message)}
+	data.Title = data.Subject + " · " + name + " · " + page.Site
+	for _, p := range commit.ParentHashes {
+		data.Parents = append(data.Parents, p.String())
+	}
+
+	ctx := c.Request.Context()
+	to, err := commit.Tree()
+	if err != nil {
+		s.serverError(c, err)
+		return
+	}
+	var from *object.Tree
+	if commit.NumParents() > 0 {
+		parent, err := commit.Parent(0)
+		if err != nil {
+			s.serverError(c, err)
+			return
+		}
+		if from, err = parent.Tree(); err != nil {
+			s.serverError(c, err)
+			return
+		}
+	}
+	changes, err := object.DiffTreeWithOptions(ctx, from, to, object.DefaultDiffTreeOptions)
+	if err != nil {
+		s.serverError(c, err)
+		return
+	}
+	patch, err := changes.PatchContext(ctx)
+	if err != nil {
+		s.serverError(c, err)
+		return
+	}
+	data.Files, data.Stats = render.BuildDiff(patch)
+	s.render(c, http.StatusOK, "commit", data)
+}
+
+// --- refs ------------------------------------------------------------------------
+
+func (s *Server) refs(c *gin.Context, name string) {
+	page, r, ok := s.openRepo(c, name, "refs")
+	if !ok {
+		return
+	}
+	data := *page
+	data.Title = "Branches and tags · " + name + " · " + page.Site
+	if page.Rev != nil {
+		b, t, err := listRefs(r)
+		if err != nil {
+			s.serverError(c, err)
+			return
+		}
+		data.Branches, data.Tags = b, t
+	}
+	s.render(c, http.StatusOK, "refs", data)
+}
+
+// --- event logs ------------------------------------------------------------------
+
+type logRow struct {
+	events.Event
+	Text     string
+	ShowAddr bool
+	ShowRepo bool
+}
+
+type logPage struct {
+	repoPage
+	Rows []logRow
+	Next string // cursor for older events
+}
+
+func (s *Server) eventRows(evs []events.Event, showRepo bool) []logRow {
+	showAddr := s.opts.Config().Log.WebShowRemoteAddr
+	rows := make([]logRow, 0, len(evs))
+	for _, ev := range evs {
+		rows = append(rows, logRow{Event: ev, Text: ev.Summary(), ShowAddr: showAddr && ev.Actor.RemoteAddr != "", ShowRepo: showRepo && ev.Repo != ""})
+	}
+	return rows
+}
+
+func (s *Server) repoLog(c *gin.Context, name string) {
+	page, _, ok := s.openRepo(c, name, "log")
+	if !ok {
+		return
+	}
+	evs, next, err := s.opts.Events.List(events.Query{Repo: name, Before: c.Query("before")})
+	if err != nil {
+		s.notFound(c, "Bad log position.")
+		return
+	}
+	data := logPage{repoPage: *page, Rows: s.eventRows(evs, false), Next: next}
+	data.Title = "Log · " + name + " · " + page.Site
+	s.render(c, http.StatusOK, "log", data)
+}
+
+// globalLog is the server-wide event log (§12.2): global events plus
+// those of repos with global_log on.
+func (s *Server) globalLog(c *gin.Context) {
+	evs, next, err := s.opts.Events.List(events.Query{Before: c.Query("before")})
+	if err != nil {
+		s.notFound(c, "Bad log position.")
+		return
+	}
+	data := logPage{repoPage: repoPage{base: s.base("Log", "log")}, Rows: s.eventRows(evs, true), Next: next}
+	s.render(c, http.StatusOK, "log", data)
+}
+
+// dirOf is the directory of a repo path, "" for the root.
+func dirOf(p string) string {
+	if d := path.Dir(p); d != "." {
+		return d
+	}
+	return ""
+}

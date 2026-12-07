@@ -1,0 +1,61 @@
+{{/* Shared pieces of every /repo/NAME page. Dot is a repoPage. */}}
+
+{{define "repohead"}}
+<div class="repohead">
+  <h1><a href="/repo/{{.Repo.Name}}">{{.Repo.Name}}</a>
+    {{- if .Repo.Mirror}} <span class="badge">mirror</span>{{end}}
+    {{- if .Repo.Locked}} <span class="badge warn">locked</span>{{end}}
+    {{- if eq .Repo.Visibility "unlisted"}} <span class="badge">unlisted</span>{{end}}
+  </h1>
+  {{with .Repo.Description}}<p class="desc">{{.}}</p>{{end}}
+</div>
+<nav class="tabs">
+  <a href="/repo/{{.Repo.Name}}{{.Q}}"{{if eq .Tab "code"}} aria-current="page"{{end}}>Code</a>
+  <a href="{{.URL "commits" ""}}"{{if eq .Tab "commits"}} aria-current="page"{{end}}>Commits</a>
+  <a href="/repo/{{.Repo.Name}}/refs"{{if eq .Tab "refs"}} aria-current="page"{{end}}>Branches &amp; tags</a>
+  <a href="/repo/{{.Repo.Name}}/log"{{if eq .Tab "log"}} aria-current="page"{{end}}>Log</a>
+</nav>
+{{end}}
+
+{{define "clone"}}
+<details class="clone">
+  <summary class="button primary">Clone</summary>
+  <div class="menu">
+    <label>HTTPS <span class="muted">(read-only)</span></label>
+    <sf-copy><input readonly value="{{.HTTPURL}}" aria-label="HTTPS clone URL"></sf-copy>
+    <label>SSH</label>
+    <sf-copy><input readonly value="{{.SSHURL}}" aria-label="SSH clone URL"></sf-copy>
+  </div>
+</details>
+{{end}}
+
+{{define "refpicker"}}
+{{if .Rev}}
+<details class="refpick">
+  <summary class="button" title="Switch branch or tag">
+    <span class="muted">{{if .Rev.Ref}}{{if .Rev.Ref.IsTag}}tag{{else}}branch{{end}}{{else}}commit{{end}}:</span> {{.Rev.Name}}
+  </summary>
+  <div class="menu">
+    {{if .Branches}}<h4>Branches</h4><ul>{{range .Branches}}<li><a href="{{$.PickURL .Name}}">{{.Name}}</a>{{if .Head}} <span class="badge">default</span>{{end}}</li>{{end}}</ul>{{end}}
+    {{if .Tags}}<h4>Tags</h4><ul>{{range .Tags}}<li><a href="{{$.PickURL .Name}}">{{.Name}}</a></li>{{end}}</ul>{{end}}
+  </div>
+</details>
+{{end}}
+{{end}}
+
+{{define "crumbs"}}
+<nav class="crumbs" aria-label="Path">
+  <a href="{{.URL "tree" ""}}">{{.Repo.Name}}</a>
+  {{- range $i, $c := .Crumbs}} / {{if eq (add $i 1) (len $.Crumbs)}}<strong>{{$c.Name}}</strong>{{else}}<a href="{{$.URL "tree" $c.Path}}">{{$c.Name}}</a>{{end}}{{end}}
+</nav>
+{{end}}
+
+{{define "commitbar"}}{{/* dot: dict-less; expects .Latest on a treePage */}}
+{{with .Latest}}
+<div class="commitbar">
+  <span class="who" title="{{.Author.Email}}">{{.Author.Name}}</span>
+  <a class="subject" href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{subject .Message}}</a>
+  <span class="meta"><a class="hash" href="/repo/{{$.Repo.Name}}/commit/{{.Hash}}">{{short .Hash.String}}</a> · {{template "time" .Committer.When}}</span>
+</div>
+{{end}}
+{{end}}
