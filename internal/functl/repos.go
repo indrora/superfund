@@ -1,7 +1,6 @@
 package functl
 
 import (
-	"flag"
 	"fmt"
 	"strings"
 
@@ -9,14 +8,10 @@ import (
 	"github.com/indrora/superfund/internal/config"
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/repo"
+	"github.com/spf13/cobra"
 )
 
-func repoList(c *call) error {
-	fs := flag.NewFlagSet("repo list", flag.ContinueOnError)
-	all := fs.Bool("all", false, "include the trash")
-	if _, err := c.parse(fs, 0, 0); err != nil {
-		return err
-	}
+func repoList(c *call, all bool) error {
 	metas, err := c.b.Repos.List()
 	if err != nil {
 		return err
@@ -29,7 +24,7 @@ func repoList(c *call) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	if *all {
+	if all {
 		c.printf("\n")
 		return trashTable(c)
 	}
@@ -57,7 +52,7 @@ func flags(m repo.Meta) string {
 }
 
 func repoShow(c *call) error {
-	m, _, err := c.repoArgs(nil, 1, 1)
+	m, _, err := c.repoArgs()
 	if err != nil {
 		return err
 	}
@@ -123,14 +118,8 @@ func hookSummary(h repo.HookOverrides, def config.HooksConfig) string {
 	return s
 }
 
-func repoCreate(c *call) error {
-	fs := flag.NewFlagSet("repo create", flag.ContinueOnError)
-	desc := fs.String("description", "", "description")
-	unlisted := fs.Bool("unlisted", false, "hide from listings")
-	pos, err := c.parse(fs, 1, 1)
-	if err != nil {
-		return err
-	}
+func repoCreate(c *call, description string, unlisted bool) error {
+	pos := c.args
 	name, err := repoName(pos[0])
 	if err != nil {
 		return err
@@ -139,10 +128,10 @@ func repoCreate(c *call) error {
 		return err
 	}
 	vis := repo.Public
-	if *unlisted {
+	if unlisted {
 		vis = repo.Unlisted
 	}
-	m, err := c.b.Repos.Create(name, repo.CreateOptions{Description: *desc, Visibility: vis})
+	m, err := c.b.Repos.Create(name, repo.CreateOptions{Description: description, Visibility: vis})
 	if err != nil {
 		return err
 	}
@@ -152,7 +141,7 @@ func repoCreate(c *call) error {
 }
 
 func repoRename(c *call) error {
-	m, pos, err := c.repoArgs(nil, 2, 2)
+	m, pos, err := c.repoArgs()
 	if err != nil {
 		return err
 	}
@@ -179,10 +168,8 @@ func repoRename(c *call) error {
 }
 
 func repoDescribe(c *call) error {
-	// Free text: everything after the name, untouched by flag parsing.
-	if len(c.args) < 1 {
-		return usagef("missing repository name")
-	}
+	// Free text: everything after the name, untouched by flag parsing (see
+	// repoCommand, which turns interspersed flags off for this command).
 	m, err := c.liveRepo(c.args[0])
 	if err != nil {
 		return err
@@ -197,7 +184,7 @@ func repoDescribe(c *call) error {
 }
 
 func repoVisibility(c *call) error {
-	m, pos, err := c.repoArgs(nil, 2, 2)
+	m, pos, err := c.repoArgs()
 	if err != nil {
 		return err
 	}
@@ -213,7 +200,7 @@ func repoVisibility(c *call) error {
 }
 
 func repoSetHead(c *call) error {
-	m, pos, err := c.repoArgs(nil, 2, 2)
+	m, pos, err := c.repoArgs()
 	if err != nil {
 		return err
 	}
@@ -242,7 +229,7 @@ func repoSetHead(c *call) error {
 }
 
 func repoSet(c *call) error {
-	m, pos, err := c.repoArgs(nil, 3, 3)
+	m, pos, err := c.repoArgs()
 	if err != nil {
 		return err
 	}
@@ -262,46 +249,50 @@ func repoSet(c *call) error {
 	}
 }
 
-func repoHooks(c *call) error {
-	fs := flag.NewFlagSet("repo hooks", flag.ContinueOnError)
-	enabled := fs.String("enabled", "", "on, off or default")
-	timeout := fs.String("timeout", "", "duration, or default")
-	maxOut := fs.String("max-output", "", "size, or default")
-	reset := fs.Bool("reset", false, "remove all overrides")
-	m, _, err := c.repoArgs(fs, 1, 1)
+// hookFlags are the flags of `repo hooks`. An empty string means the flag
+// was not given, which leaves that override as it is.
+type hookFlags struct {
+	enabled   string
+	timeout   string
+	maxOutput string
+	reset     bool
+}
+
+func repoHooks(c *call, opts hookFlags) error {
+	m, _, err := c.repoArgs()
 	if err != nil {
 		return err
 	}
 	def := c.b.Config().Server.Hooks
-	if *enabled == "" && *timeout == "" && *maxOut == "" && !*reset {
+	if opts.enabled == "" && opts.timeout == "" && opts.maxOutput == "" && !opts.reset {
 		c.printf("%s: %s\n", m.Name, hookSummary(m.Hooks, def))
 		return nil
 	}
 
 	var next repo.HookOverrides
-	if !*reset {
+	if !opts.reset {
 		next = m.Hooks
-		if *enabled != "" {
-			if next.Enabled, err = onOff(*enabled); err != nil {
+		if opts.enabled != "" {
+			if next.Enabled, err = onOff(opts.enabled); err != nil {
 				return err
 			}
 		}
-		if *timeout != "" {
+		if opts.timeout != "" {
 			next.Timeout = nil
-			if *timeout != "default" {
-				d, err := config.ParseDuration(*timeout)
+			if opts.timeout != "default" {
+				d, err := config.ParseDuration(opts.timeout)
 				if err != nil || d <= 0 {
-					return usagef("bad --timeout %q", *timeout)
+					return usagef("bad --timeout %q", opts.timeout)
 				}
 				next.Timeout = &d
 			}
 		}
-		if *maxOut != "" {
+		if opts.maxOutput != "" {
 			next.MaxOutput = nil
-			if *maxOut != "default" {
-				sz, err := config.ParseSize(*maxOut)
+			if opts.maxOutput != "default" {
+				sz, err := config.ParseSize(opts.maxOutput)
 				if err != nil || sz <= 0 {
-					return usagef("bad --max-output %q", *maxOut)
+					return usagef("bad --max-output %q", opts.maxOutput)
 				}
 				next.MaxOutput = &sz
 			}
@@ -318,7 +309,7 @@ func repoLock(c *call) error   { return setLocked(c, true) }
 func repoUnlock(c *call) error { return setLocked(c, false) }
 
 func setLocked(c *call, locked bool) error {
-	m, _, err := c.repoArgs(nil, 1, 1)
+	m, _, err := c.repoArgs()
 	if err != nil {
 		return err
 	}
@@ -336,7 +327,7 @@ func setLocked(c *call, locked bool) error {
 }
 
 func repoDelete(c *call) error {
-	m, _, err := c.repoArgs(nil, 1, 1)
+	m, _, err := c.repoArgs()
 	if err != nil {
 		return err
 	}
@@ -351,4 +342,49 @@ func repoDelete(c *call) error {
 	c.printf("moved %s to the trash as %s (purged after %s; `functl trash restore %s` to undo)\n",
 		m.Name, e.ID, c.b.Config().Repos.TrashRetention, e.ID)
 	return nil
+}
+
+// repoCommand is `functl repo ...`.
+func (t *tree) repoCommand() *cobra.Command {
+	var all bool
+	list := t.leaf("list", "list repositories", cobra.NoArgs,
+		func(c *call) error { return repoList(c, all) })
+	list.Flags().BoolVar(&all, "all", false, "also list the trash")
+
+	var description string
+	var unlisted bool
+	create := t.leaf("create <name>", "create an empty repository", cobra.ExactArgs(1),
+		func(c *call) error { return repoCreate(c, description, unlisted) })
+	create.Flags().StringVar(&description, "description", "", "the repository's description")
+	create.Flags().BoolVar(&unlisted, "unlisted", false, "hide it from listings")
+
+	describe := t.leaf("describe <name> [text...]", "set the description (no text clears it)",
+		cobra.MinimumNArgs(1), repoDescribe)
+	// The description is free text: stop looking for flags at the name, so
+	// `repo describe tool --fast parser` describes it as "--fast parser"
+	// and doesn't fail on an unknown flag.
+	describe.Flags().SetInterspersed(false)
+
+	var hooks hookFlags
+	hooksCmd := t.leaf("hooks <name>", "show or override hook settings", cobra.ExactArgs(1),
+		func(c *call) error { return repoHooks(c, hooks) })
+	hooksCmd.Flags().StringVar(&hooks.enabled, "enabled", "", "on, off or default")
+	hooksCmd.Flags().StringVar(&hooks.timeout, "timeout", "", "a duration such as 5m, or default")
+	hooksCmd.Flags().StringVar(&hooks.maxOutput, "max-output", "", "a size such as 4MiB, or default")
+	hooksCmd.Flags().BoolVar(&hooks.reset, "reset", false, "remove all overrides")
+
+	return group("repo", "manage repositories",
+		list,
+		t.leaf("show <name>", "show one repository's settings", cobra.ExactArgs(1), repoShow),
+		create,
+		t.leaf("rename <old> <new>", "rename a repository (its event log moves too)", cobra.ExactArgs(2), repoRename),
+		describe,
+		t.leaf("visibility <name> public|unlisted", "list or hide a repository", cobra.ExactArgs(2), repoVisibility),
+		t.leaf("set-head <name> <branch>", "change the default branch", cobra.ExactArgs(2), repoSetHead),
+		t.leaf("set <name> global-log on|off|default", "show or hide its events in the global log", cobra.ExactArgs(3), repoSet),
+		hooksCmd,
+		t.leaf("lock <name>", "refuse pushes from non-admins", cobra.ExactArgs(1), repoLock),
+		t.leaf("unlock <name>", "allow pushes again", cobra.ExactArgs(1), repoUnlock),
+		t.leaf("delete <name>", "move a repository to the trash", cobra.ExactArgs(1), repoDelete),
+	)
 }

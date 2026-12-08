@@ -6,12 +6,10 @@ import (
 
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/keys"
+	"github.com/spf13/cobra"
 )
 
 func keyList(c *call) error {
-	if _, err := c.noFlags(0, 0); err != nil {
-		return err
-	}
 	tw := c.table()
 	fmt.Fprintln(tw, "ROLE\tFINGERPRINT\tTYPE\tNAME")
 	for _, k := range c.b.Admins().Keys() {
@@ -30,9 +28,6 @@ func keyList(c *call) error {
 func keyAdd(c *call) error {
 	// A key line arrives split into words unless the admin quoted it; put it
 	// back together.
-	if len(c.args) == 0 {
-		return usagef("missing key")
-	}
 	line := strings.Join(c.args, " ")
 	k, err := keys.ParseLine(line)
 	if err != nil {
@@ -51,10 +46,7 @@ func keyAdd(c *call) error {
 }
 
 func keyDel(c *call) error {
-	pos, err := c.noFlags(1, 1)
-	if err != nil {
-		return err
-	}
+	pos := c.args
 	fp := pos[0]
 	if !strings.HasPrefix(fp, "SHA256:") {
 		fp = "SHA256:" + fp
@@ -74,4 +66,18 @@ func keyDel(c *call) error {
 		c.printf("note: this key is still an admin key in config.toml\n")
 	}
 	return nil
+}
+
+// keyCommand is `functl key ...`.
+func (t *tree) keyCommand() *cobra.Command {
+	add := t.leaf("add <authorized_keys line>", "allow a key to push", cobra.MinimumNArgs(1), keyAdd)
+	// A key line is free text that arrives split into words. Stop looking
+	// for flags at its first word, so a comment such as "-laptop" at the end
+	// of the line is kept as part of the key and not read as a flag.
+	add.Flags().SetInterspersed(false)
+	return group("key", "manage the keys that may push",
+		t.leaf("list", "list admin and push keys", cobra.NoArgs, keyList),
+		add,
+		t.leaf("del <SHA256:fingerprint>", "remove a key from the keyfile", cobra.ExactArgs(1), keyDel),
+	)
 }

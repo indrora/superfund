@@ -3,14 +3,14 @@
 // checks that before calling Run.
 //
 // Output is plain text meant for people; exit status is 0 on success, 1 on
-// failure and 2 on a usage error. Every command that changes something
+// failure and 2 on a usage error. Commands and flags are parsed by Cobra;
+// each file builds the commands it implements (see tree). Every command that changes something
 // records an event attributed to the admin who ran it.
 package functl
 
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"strings"
@@ -26,6 +26,7 @@ import (
 	"github.com/indrora/superfund/internal/names"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
+	"github.com/spf13/cobra"
 )
 
 // Backend is everything functl acts on. The func fields return current
@@ -60,23 +61,15 @@ type ArchiveCache interface {
 
 // Functl runs admin commands.
 type Functl struct {
-	b    Backend
-	cmds []*command
+	b Backend
 }
 
-type command struct {
-	path  string // "repo create"
-	args  string // usage after the path
-	help  string
-	run   func(c *call) error
-	group string
-}
-
-// call is one invocation.
+// call is one invocation of one command.
 type call struct {
-	ctx  context.Context
-	id   githost.Identity
-	cmd  *command
+	ctx context.Context
+	id  githost.Identity
+	// args are the positional arguments. Cobra has already taken the flags
+	// out and checked the count against the command's Args.
 	args []string
 	out  io.Writer
 	b    *Backend
@@ -89,114 +82,122 @@ func (e usageError) Error() string { return e.msg }
 
 func usagef(format string, args ...any) error { return usageError{fmt.Sprintf(format, args...)} }
 
+func init() {
+	// On Windows, Cobra checks whether the process was started by a
+	// double-click in Explorer and, if so, prints MousetrapHelpText, waits
+	// and exits. That is meant for command line programs; functl runs inside
+	// the server, which may well be started that way, and the first admin
+	// command must not take the server down. An empty text turns it off.
+	cobra.MousetrapHelpText = ""
+}
+
 // New builds functl over b.
 func New(b Backend) *Functl {
 	if b.Log == nil {
 		b.Log = log.Default()
 	}
-	f := &Functl{b: b}
-	f.cmds = []*command{
-		{group: "Keys", path: "key list", help: "list admin and push keys", run: keyList},
-		{group: "Keys", path: "key add", args: "<authorized_keys line>", help: "allow a key to push", run: keyAdd},
-		{group: "Keys", path: "key del", args: "<SHA256:fingerprint>", help: "remove a key from the keyfile", run: keyDel},
+	return &Functl{b: b}
+}
 
-		{group: "Repositories", path: "repo list", args: "[--all]", help: "list repositories (--all adds the trash)", run: repoList},
-		{group: "Repositories", path: "repo show", args: "<name>", help: "show one repository's settings", run: repoShow},
-		{group: "Repositories", path: "repo create", args: "<name> [--description text] [--unlisted]", help: "create an empty repository", run: repoCreate},
-		{group: "Repositories", path: "repo rename", args: "<old> <new>", help: "rename a repository (its event log moves too)", run: repoRename},
-		{group: "Repositories", path: "repo describe", args: "<name> <text...>", help: "set the description (no text clears it)", run: repoDescribe},
-		{group: "Repositories", path: "repo visibility", args: "<name> public|unlisted", help: "list or hide a repository", run: repoVisibility},
-		{group: "Repositories", path: "repo set-head", args: "<name> <branch>", help: "change the default branch", run: repoSetHead},
-		{group: "Repositories", path: "repo set", args: "<name> global-log on|off|default", help: "show or hide its events in the global log", run: repoSet},
-		{group: "Repositories", path: "repo hooks", args: "<name> [--enabled on|off|default] [--timeout 5m] [--max-output 4MiB] [--reset]", help: "show or override hook settings", run: repoHooks},
-		{group: "Repositories", path: "repo lock", args: "<name>", help: "refuse pushes from non-admins", run: repoLock},
-		{group: "Repositories", path: "repo unlock", args: "<name>", help: "allow pushes again", run: repoUnlock},
-		{group: "Repositories", path: "repo delete", args: "<name>", help: "move a repository to the trash", run: repoDelete},
+// tree builds the command tree of one invocation.
+//
+// A tree is built for every Run and thrown away afterwards. Cobra commands
+// keep what they parsed (flag values, arguments, the context), so a tree
+// shared between two SSH sessions running functl at once would be a data
+// race, and a flag given in one invocation would still be set in the next.
+type tree struct {
+	id githost.Identity
+	b  *Backend
+}
 
-		{group: "Mirrors", path: "mirror list", help: "list mirrors with their last and next sync", run: mirrorList},
-		{group: "Mirrors", path: "mirror add", args: "<name> <upstream> [--cadence 6h] [--timestamp] [--timestamp-branch main,dev] [--token-env VAR | --token-file F | --ssh-key K --ssh-known-hosts H]", help: "mirror an upstream (edits config.toml)", run: mirrorAdd},
-		{group: "Mirrors", path: "mirror sync", args: "<name> [--wait]", help: "start syncing a mirror now; --wait stays for the result", run: mirrorSync},
-		{group: "Mirrors", path: "mirror del", args: "<name>", help: "stop mirroring; the repository stays, read-only", run: mirrorDel},
-		{group: "Mirrors", path: "mirror convert", args: "<name>", help: "make a mirror an ordinary, pushable repository", run: mirrorConvert},
+// root returns the whole `functl` command for an invocation by id.
+func (f *Functl) root(id githost.Identity) *cobra.Command {
+	t := &tree{id: id, b: &f.b}
+	root := group("functl", "Superfund's admin command line",
+		t.keyCommand(), t.repoCommand(), t.mirrorCommand(), t.trashCommand(), t.reindexCommand())
+	root.AddCommand(t.opsCommands()...)
+	// Run reports errors itself, in functl's own format and with its exit
+	// codes, so Cobra must print neither the error nor the usage text.
+	root.SilenceErrors = true
+	root.SilenceUsage = true
+	// Shell completion scripts are no use over `ssh git@host functl ...`.
+	root.CompletionOptions.DisableDefaultCmd = true
+	// A bad flag is a usage error (exit 2) like a bad argument count. The
+	// function is inherited by every subcommand.
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usageError{err.Error()} })
+	return root
+}
 
-		{group: "Trash", path: "trash list", help: "list deleted repositories", run: trashList},
-		{group: "Trash", path: "trash restore", args: "<id> [newname]", help: "bring a deleted repository back", run: trashRestore},
-		{group: "Trash", path: "trash purge", args: "<id> | --expired", help: "delete permanently", run: trashPurge},
-
-		{group: "Operations", path: "log", args: "[repo] [--since 24h] [--type push] [-n 50] [--before ID] [-v]", help: "show the event log, newest first", run: logCmd},
-		{group: "Operations", path: "status", help: "show server status", run: status},
-		{group: "Operations", path: "config reload", help: "reload config.toml and the keyfile", run: configReload},
-		{group: "Operations", path: "reindex", args: "[repo]", help: "rebuild the search index (all repositories if none given)", run: reindex},
-		{group: "Operations", path: "cache flush", args: "[repo]", help: "drop cached data (safe; it is rebuilt)", run: cacheFlush},
-		{group: "Operations", path: "help", args: "[command]", help: "show this help", run: nil},
+// group returns a command that only holds subcommands, such as `repo`. Run
+// by itself it prints its help; followed by a word that is no subcommand it
+// is a usage error. (Without Args and RunE, Cobra would print the help and
+// report success for `functl repo frobnicate`.)
+func group(use, short string, children ...*cobra.Command) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  positional(cobra.NoArgs),
+		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	return f
+	cmd.AddCommand(children...)
+	return cmd
+}
+
+// leaf returns a command that does something: use is its name and the
+// arguments it takes ("create <name>"), args checks how many it was given,
+// and run is called with them once the flags are parsed.
+func (t *tree) leaf(use, short string, args cobra.PositionalArgs, run func(c *call) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  positional(args),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return run(&call{ctx: cmd.Context(), id: t.id, args: args, out: cmd.OutOrStdout(), b: t.b})
+		},
+	}
+}
+
+// positional makes a failed argument check a usage error, so that Run exits
+// 2 and shows the usage line.
+func positional(check cobra.PositionalArgs) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := check(cmd, args); err != nil {
+			return usageError{err.Error()}
+		}
+		return nil
+	}
 }
 
 // Run executes one functl command line (without the leading "functl").
 func (f *Functl) Run(ctx context.Context, id githost.Identity, args []string, stdout, stderr io.Writer) int {
 	// Everything functl prints goes through terminalSafe, so no command can
 	// forget to defuse the outside text it shows (ref names, descriptions,
-	// key comments, mirror and hook errors).
+	// key comments, mirror and hook errors). That includes Cobra's own help
+	// and the arguments it quotes back in errors.
 	stdout, stderr = safeWriter{stdout}, safeWriter{stderr}
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		f.help(stdout, args)
-		return 0
+	if args == nil {
+		// Given nil, Cobra falls back to os.Args: the server's own command
+		// line, not the admin's.
+		args = []string{}
 	}
-	cmd, rest := f.find(args)
-	if cmd == nil {
-		fmt.Fprintf(stderr, "ERROR: unknown command %q; try `functl help`\n", strings.Join(args, " "))
-		return 2
-	}
-	c := &call{ctx: ctx, id: id, cmd: cmd, args: rest, out: stdout, b: &f.b}
-	err := cmd.run(c)
+	root := f.root(id)
+	root.SetArgs(args)
+	root.SetOut(stdout)
+	root.SetErr(stderr)
+	// cmd is the command the error belongs to: the one that ran, or the
+	// deepest one found when the arguments didn't fit.
+	cmd, err := root.ExecuteContextC(ctx)
 	var ue usageError
 	switch {
 	case err == nil:
 		return 0
 	case errors.As(err, &ue):
-		fmt.Fprintf(stderr, "ERROR: %s\nusage: functl %s %s\n", ue.msg, cmd.path, cmd.args)
+		fmt.Fprintf(stderr, "ERROR: %s\nusage: %s\nhelp:  %s --help\n", ue.msg, cmd.UseLine(), cmd.CommandPath())
 		return 2
 	default:
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
-}
-
-// find matches the longest command path at the start of args.
-func (f *Functl) find(args []string) (*command, []string) {
-	for n := min(2, len(args)); n >= 1; n-- {
-		p := strings.Join(args[:n], " ")
-		for _, c := range f.cmds {
-			if c.path == p && c.run != nil {
-				return c, args[n:]
-			}
-		}
-	}
-	return nil, nil
-}
-
-func (f *Functl) help(w io.Writer, args []string) {
-	topic := ""
-	if len(args) > 1 {
-		topic = strings.Join(args[1:], " ")
-	}
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	group := ""
-	for _, c := range f.cmds {
-		if topic != "" && !strings.HasPrefix(c.path, topic) {
-			continue
-		}
-		if c.group != group {
-			if group != "" {
-				fmt.Fprintln(tw)
-			}
-			fmt.Fprintf(tw, "%s:\n", c.group)
-			group = c.group
-		}
-		fmt.Fprintf(tw, "  functl %s %s\t%s\n", c.path, c.args, c.help)
-	}
-	_ = tw.Flush()
 }
 
 // --- helpers ------------------------------------------------------------
@@ -253,35 +254,6 @@ var lineBreaks = strings.NewReplacer("\r\n", "⏎", "\n", "⏎", "\r", "⏎", "\
 
 // oneLine flattens s for a table cell or a one-line field.
 func oneLine(s string) string { return lineBreaks.Replace(s) }
-
-// parse parses flags that may appear anywhere among the positional
-// arguments, and checks the positional count is within [minPos, maxPos]
-// (maxPos < 0 means unlimited).
-func (c *call) parse(fs *flag.FlagSet, minPos, maxPos int) ([]string, error) {
-	fs.SetOutput(io.Discard)
-	args := c.args
-	var pos []string
-	for {
-		if err := fs.Parse(args); err != nil {
-			return nil, usagef("%v", err)
-		}
-		args = fs.Args()
-		if len(args) == 0 {
-			break
-		}
-		pos = append(pos, args[0])
-		args = args[1:]
-	}
-	if len(pos) < minPos || (maxPos >= 0 && len(pos) > maxPos) {
-		return nil, usagef("wrong number of arguments")
-	}
-	return pos, nil
-}
-
-// noFlags is parse for commands without flags.
-func (c *call) noFlags(minPos, maxPos int) ([]string, error) {
-	return c.parse(flag.NewFlagSet(c.cmd.path, flag.ContinueOnError), minPos, maxPos)
-}
 
 // update applies fn to a repo's metadata and, if the value fn reports
 // changed, records an event of type typ and says what changed. The event's
@@ -345,19 +317,12 @@ func (c *call) liveRepo(s string) (repo.Meta, error) {
 	return c.b.Repos.Get(n)
 }
 
-// repoArgs is parse for commands whose first positional argument names a
-// live repo: it returns that repo and the positionals after it. minPos and
-// maxPos count the name; fs may be nil for commands without flags.
-func (c *call) repoArgs(fs *flag.FlagSet, minPos, maxPos int) (repo.Meta, []string, error) {
-	if fs == nil {
-		fs = flag.NewFlagSet(c.cmd.path, flag.ContinueOnError)
-	}
-	pos, err := c.parse(fs, max(minPos, 1), maxPos)
-	if err != nil {
-		return repo.Meta{}, nil, err
-	}
-	m, err := c.liveRepo(pos[0])
-	return m, pos[1:], err
+// repoArgs returns the live repo that the first positional argument names,
+// and the positionals after it. Only commands whose Args demand at least one
+// argument may call it: Cobra has checked the count before the command runs.
+func (c *call) repoArgs() (repo.Meta, []string, error) {
+	m, err := c.liveRepo(c.args[0])
+	return m, c.args[1:], err
 }
 
 // notMirrorName refuses names that config.toml reserves for mirrors.

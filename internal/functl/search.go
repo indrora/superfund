@@ -5,6 +5,7 @@ import (
 
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/search"
+	"github.com/spf13/cobra"
 )
 
 // Indexer is the part of the search service functl uses.
@@ -37,10 +38,7 @@ func indexCell(b *Backend, name string) string {
 
 // reindex: functl reindex [repo]
 func reindex(c *call) error {
-	pos, err := c.noFlags(0, 1)
-	if err != nil {
-		return err
-	}
+	pos := c.args
 	if c.b.Search == nil {
 		return fmt.Errorf("search is not available")
 	}
@@ -71,4 +69,10 @@ func searchStatus(b *Backend) string {
 	}
 	p, q, r := b.Search.QueueDepth()
 	return fmt.Sprintf("%d waiting (debounce), %d queued, %d indexing", p, q, r)
+}
+
+// reindexCommand is `functl reindex [repo]`.
+func (t *tree) reindexCommand() *cobra.Command {
+	return t.leaf("reindex [repo]", "rebuild the search index (all repositories if none given)",
+		cobra.MaximumNArgs(1), reindex)
 }

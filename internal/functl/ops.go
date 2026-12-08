@@ -2,7 +2,6 @@ package functl
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"runtime"
 	"strings"
@@ -12,14 +11,12 @@ import (
 	"github.com/indrora/superfund/internal/events"
 	"github.com/indrora/superfund/internal/repo"
 	"github.com/indrora/superfund/internal/store"
+	"github.com/spf13/cobra"
 )
 
 // --- trash --------------------------------------------------------------
 
 func trashList(c *call) error {
-	if _, err := c.noFlags(0, 0); err != nil {
-		return err
-	}
 	return trashTable(c)
 }
 
@@ -46,10 +43,8 @@ func trashTable(c *call) error {
 }
 
 func trashRestore(c *call) error {
-	pos, err := c.noFlags(1, 2)
-	if err != nil {
-		return err
-	}
+	pos := c.args
+	var err error
 	newName := ""
 	if len(pos) == 2 {
 		if newName, err = repoName(pos[1]); err != nil {
@@ -68,15 +63,10 @@ func trashRestore(c *call) error {
 	return nil
 }
 
-func trashPurge(c *call) error {
-	fs := flag.NewFlagSet("trash purge", flag.ContinueOnError)
-	expired := fs.Bool("expired", false, "purge everything past trash_retention")
-	pos, err := c.parse(fs, 0, 1)
-	if err != nil {
-		return err
-	}
+func trashPurge(c *call, expired bool) error {
+	pos := c.args
 	switch {
-	case *expired && len(pos) == 0:
+	case expired && len(pos) == 0:
 		purged, err := c.b.Repos.PurgeExpired(c.b.Config().Repos.TrashRetention.D())
 		for _, e := range purged {
 			c.publish(events.TypeAdminTrashPurge, e.Name, events.ChangeData{Before: e.ID, Note: "expired"})
@@ -86,7 +76,7 @@ func trashPurge(c *call) error {
 			c.printf("nothing has expired\n")
 		}
 		return err
-	case !*expired && len(pos) == 1:
+	case !expired && len(pos) == 1:
 		var name string
 		for _, e := range mustTrash(c) {
 			if e.ID == pos[0] {
@@ -111,19 +101,20 @@ func mustTrash(c *call) []repo.TrashEntry {
 
 // --- log ----------------------------------------------------------------
 
-func logCmd(c *call) error {
-	fs := flag.NewFlagSet("log", flag.ContinueOnError)
-	since := fs.String("since", "", "only events newer than this (e.g. 24h, 7d)")
-	typ := fs.String("type", "", `event type, or a prefix ending in "." (e.g. repo.)`)
-	n := fs.Int("n", 50, "how many events")
-	before := fs.String("before", "", "continue from this event ID")
-	verbose := fs.Bool("v", false, "show each event's full payload (hook output included)")
-	pos, err := c.parse(fs, 0, 1)
-	if err != nil {
-		return err
-	}
-	q := events.Query{Type: *typ, Limit: *n, Before: *before}
-	if *n < 1 || *n > 1000 {
+// logFlags are the flags of `log`.
+type logFlags struct {
+	since   string
+	typ     string
+	limit   int
+	before  string
+	verbose bool
+}
+
+func logCmd(c *call, opts logFlags) error {
+	pos := c.args
+	var err error
+	q := events.Query{Type: opts.typ, Limit: opts.limit, Before: opts.before}
+	if opts.limit < 1 || opts.limit > 1000 {
 		return usagef("-n must be between 1 and 1000")
 	}
 	if len(pos) == 1 {
@@ -131,8 +122,8 @@ func logCmd(c *call) error {
 			return err
 		}
 	}
-	if *since != "" {
-		d, err := config.ParseDuration(*since)
+	if opts.since != "" {
+		d, err := config.ParseDuration(opts.since)
 		if err != nil {
 			return usagef("bad --since: %v", err)
 		}
@@ -146,12 +137,12 @@ func logCmd(c *call) error {
 		c.printf("no events\n")
 		return nil
 	}
-	if *verbose {
+	if opts.verbose {
 		for _, ev := range evs {
 			c.printEventLong(ev)
 		}
 		if next != "" {
-			c.printf("more: functl log %s--before %s\n", moreArgs(q.Repo, *typ, *since, *n, true), next)
+			c.printf("more: functl log %s--before %s\n", moreArgs(q.Repo, opts.typ, opts.since, opts.limit, true), next)
 		}
 		return nil
 	}
@@ -172,7 +163,7 @@ func logCmd(c *call) error {
 		return err
 	}
 	if next != "" {
-		c.printf("\nmore: functl log %s--before %s\n", moreArgs(q.Repo, *typ, *since, *n, false), next)
+		c.printf("\nmore: functl log %s--before %s\n", moreArgs(q.Repo, opts.typ, opts.since, opts.limit, false), next)
 	}
 	return nil
 }
@@ -251,9 +242,6 @@ func moreArgs(repo, typ, since string, n int, verbose bool) string {
 // --- status / config / cache ---------------------------------------------
 
 func status(c *call) error {
-	if _, err := c.noFlags(0, 0); err != nil {
-		return err
-	}
 	cfg := c.b.Config()
 	metas, err := c.b.Repos.List()
 	if err != nil {
@@ -301,9 +289,6 @@ func status(c *call) error {
 }
 
 func configReload(c *call) error {
-	if _, err := c.noFlags(0, 0); err != nil {
-		return err
-	}
 	if c.b.Reload == nil {
 		return errors.New("reload is not available")
 	}
@@ -316,10 +301,7 @@ func configReload(c *call) error {
 }
 
 func cacheFlush(c *call) error {
-	pos, err := c.noFlags(0, 1)
-	if err != nil {
-		return err
-	}
+	pos := c.args
 	if len(pos) == 1 {
 		m, err := c.liveRepo(pos[0])
 		if err != nil {
@@ -356,4 +338,45 @@ func (c *call) flushArchives(drop func(ArchiveCache) error) string {
 		return "; some archives are in use and are removed later"
 	}
 	return ""
+}
+
+// --- commands -------------------------------------------------------------
+
+// trashCommand is `functl trash ...`.
+func (t *tree) trashCommand() *cobra.Command {
+	var expired bool
+	purge := t.leaf("purge [id]", "delete permanently: one trash id, or everything --expired",
+		cobra.MaximumNArgs(1), func(c *call) error { return trashPurge(c, expired) })
+	purge.Flags().BoolVar(&expired, "expired", false, "purge everything past trash_retention")
+
+	return group("trash", "list, restore and purge deleted repositories",
+		t.leaf("list", "list deleted repositories", cobra.NoArgs, trashList),
+		t.leaf("restore <id> [newname]", "bring a deleted repository back", cobra.RangeArgs(1, 2), trashRestore),
+		purge,
+	)
+}
+
+// opsCommands are the commands about the server itself: log, status,
+// config and cache.
+func (t *tree) opsCommands() []*cobra.Command {
+	var opts logFlags
+	logCommand := t.leaf("log [repo]", "show the event log, newest first", cobra.MaximumNArgs(1),
+		func(c *call) error { return logCmd(c, opts) })
+	flags := logCommand.Flags()
+	flags.StringVar(&opts.since, "since", "", "only events newer than this (e.g. 24h, 7d)")
+	flags.StringVar(&opts.typ, "type", "", `event type, or a prefix ending in "." (e.g. repo.)`)
+	// pflag wants a long name behind every short one; -n and -v are what
+	// functl has always taken and what the "more:" hint prints.
+	flags.IntVarP(&opts.limit, "limit", "n", 50, "how many events (1 to 1000)")
+	flags.StringVar(&opts.before, "before", "", "continue from this event ID")
+	flags.BoolVarP(&opts.verbose, "verbose", "v", false, "show each event's full payload (hook output included)")
+
+	return []*cobra.Command{
+		logCommand,
+		t.leaf("status", "show server status", cobra.NoArgs, status),
+		group("config", "manage the running configuration",
+			t.leaf("reload", "reload config.toml and the keyfile", cobra.NoArgs, configReload)),
+		group("cache", "manage cached data",
+			t.leaf("flush [repo]", "drop cached data (safe; it is rebuilt)", cobra.MaximumNArgs(1), cacheFlush)),
+	}
 }

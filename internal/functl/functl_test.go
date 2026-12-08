@@ -110,15 +110,41 @@ func (fx *fixture) lastEvent(repoName string) events.Event {
 
 func TestHelpAndUsage(t *testing.T) {
 	fx := newFixture(t)
-	if out := fx.ok("help"); !strings.Contains(out, "functl repo create") || !strings.Contains(out, "functl key add") {
-		t.Fatalf("help:\n%s", out)
+	// Help is Cobra's: the root lists the top-level commands, a group lists
+	// its subcommands, and a command shows its usage line and flags.
+	for _, args := range [][]string{{}, {"help"}, {"--help"}, {"-h"}} {
+		if out := fx.ok(args...); !strings.Contains(out, "manage repositories") || !strings.Contains(out, "show server status") {
+			t.Fatalf("functl %v:\n%s", args, out)
+		}
 	}
-	if out := fx.ok("help", "trash"); strings.Contains(out, "repo create") || !strings.Contains(out, "trash purge") {
-		t.Fatalf("help trash:\n%s", out)
+	for _, args := range [][]string{{"help", "trash"}, {"trash", "--help"}, {"trash"}} {
+		if out := fx.ok(args...); strings.Contains(out, "create") || !strings.Contains(out, "purge") {
+			t.Fatalf("functl %v:\n%s", args, out)
+		}
+	}
+	if out := fx.ok("help", "repo", "create"); !strings.Contains(out, "functl repo create <name>") || !strings.Contains(out, "--unlisted") {
+		t.Fatalf("help repo create:\n%s", out)
+	}
+	if out := fx.ok("help"); strings.Contains(out, "completion") {
+		t.Fatalf("help offers shell completion:\n%s", out)
 	}
 	fx.fail(2, "unknown command", "frobnicate")
+	fx.fail(2, "unknown command", "repo", "frobnicate")
 	fx.fail(2, "usage: functl repo lock <name>", "repo", "lock")
-	fx.fail(2, "flag provided but not defined", "repo", "list", "--bogus")
+	fx.fail(2, "unknown flag: --bogus", "repo", "list", "--bogus")
+	// Flags may come before or after the positional arguments.
+	fx.ok("repo", "create", "--unlisted", "flags-first")
+	fx.ok("repo", "create", "flags-last", "--unlisted")
+	// Free text is not searched for flags once it has begun.
+	fx.ok("repo", "describe", "flags-first", "--fast", "parser")
+	if out := fx.ok("repo", "show", "flags-first"); !strings.Contains(out, "--fast parser") {
+		t.Fatalf("description lost its dashes:\n%s", out)
+	}
+	// Nothing parsed in one invocation is left set in the next.
+	fx.ok("repo", "list", "--all")
+	if out := fx.ok("repo", "list"); strings.Contains(out, "trash is empty") {
+		t.Fatalf("--all leaked into the next run:\n%s", out)
+	}
 }
 
 func TestKeys(t *testing.T) {
