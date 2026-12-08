@@ -63,9 +63,12 @@ func mirrorList(c *call) error {
 	return tw.Flush()
 }
 
-// mirror sync NAME
+// mirror sync NAME [--wait]: start a sync and return; with --wait, stay
+// for the result.
 func mirrorSync(c *call) error {
-	pos, err := c.noFlags(1, 1)
+	fs := flag.NewFlagSet("mirror sync", flag.ContinueOnError)
+	wait := fs.Bool("wait", false, "wait for the sync to finish and show what changed")
+	pos, err := c.parse(fs, 1, 1)
 	if err != nil {
 		return err
 	}
@@ -77,9 +80,29 @@ func mirrorSync(c *call) error {
 	if err != nil {
 		return err
 	}
+	if !*wait {
+		started, err := ms.Start(name, c.id.Actor())
+		if err != nil {
+			return err
+		}
+		if started {
+			c.printf("sync of %s started", name)
+		} else {
+			c.printf("%s is already syncing", name)
+		}
+		c.printf("; see `functl mirror list` or `functl log %s`, or use --wait\n", name)
+		return nil
+	}
 	c.printf("syncing %s...\n", name)
-	res, _, err := ms.SyncNow(c.ctx, name, c.id.Actor())
+	res, joined, err := ms.SyncNow(c.ctx, name, c.id.Actor())
+	if joined {
+		c.printf("(joined the sync already in progress)\n")
+	}
 	if err != nil {
+		if c.ctx.Err() != nil {
+			// The session ended, not the sync: it carries on in the server.
+			return fmt.Errorf("stopped waiting (%w); the sync carries on in the server", err)
+		}
 		return err
 	}
 	ev, err := events.New(events.TypeMirrorSync, name, c.id.Actor(), res)

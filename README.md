@@ -148,10 +148,10 @@ functl repo lock REPO                   # no pushes, except by admins
 functl repo unlock REPO
 functl repo delete REPO                 # move to the trash
 
-functl mirror list                      # last and next sync of each mirror
+functl mirror list                      # sync status, last and next sync of each mirror
 functl mirror add NAME UPSTREAM [--cadence 6h] [--timestamp] [--timestamp-branch main,dev]
                   [--token-env VAR | --token-file F | --ssh-key K --ssh-known-hosts H]
-functl mirror sync NAME                 # sync now and show what changed
+functl mirror sync NAME [--wait]        # start a sync now; --wait shows what changed
 functl mirror del NAME                  # stop mirroring; the repo stays, read-only
 functl mirror convert NAME              # make a mirror an ordinary, pushable repo
 

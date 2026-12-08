@@ -28,6 +28,10 @@ type fakeMirrors struct {
 	// lastError and syncErr stand in for what a hostile upstream can say.
 	lastError string
 	syncErr   error
+	// waited lists SyncNow calls only; busy makes every mirror look like
+	// it is syncing already.
+	waited []string
+	busy   bool
 }
 
 func (f *fakeMirrors) record(name string) {
@@ -42,15 +46,18 @@ func (f *fakeMirrors) record(name string) {
 
 func (f *fakeMirrors) Start(name string, _ events.Actor) (bool, error) {
 	f.record(name)
-	return true, nil
+	return !f.busy, nil
 }
 
 func (f *fakeMirrors) SyncNow(_ context.Context, name string, _ events.Actor) (events.MirrorSyncData, bool, error) {
 	f.record(name)
+	f.mu.Lock()
+	f.waited = append(f.waited, name)
+	f.mu.Unlock()
 	if f.syncErr != nil {
-		return events.MirrorSyncData{}, false, f.syncErr
+		return events.MirrorSyncData{}, f.busy, f.syncErr
 	}
-	return events.MirrorSyncData{Added: []string{"main"}, Duration: "1s"}, false, nil
+	return events.MirrorSyncData{Added: []string{"main"}, Duration: "1s"}, f.busy, nil
 }
 
 func (f *fakeMirrors) List() []mirror.Status {
@@ -153,9 +160,36 @@ func TestMirrorCommands(t *testing.T) {
 	if out := fx.ok("mirror", "list"); !strings.Contains(out, "newone") || !strings.Contains(out, "never synced") {
 		t.Errorf("list:\n%s", out)
 	}
-	if out := fx.ok("mirror", "sync", "newone"); !strings.Contains(out, "added main") {
+	// mirror add's first sync was started, not waited for.
+	if len(fm.waited) != 0 {
+		t.Errorf("mirror add waited for its sync: %v", fm.waited)
+	}
+	// Without --wait, sync starts the sync and returns.
+	if out := fx.ok("mirror", "sync", "newone"); !strings.Contains(out, "sync of newone started") || strings.Contains(out, "added main") {
 		t.Errorf("sync output: %s", out)
 	}
+	if len(fm.waited) != 0 {
+		t.Errorf("sync without --wait waited: %v", fm.waited)
+	}
+	// --wait stays for the result, before or after the name.
+	if out := fx.ok("mirror", "sync", "--wait", "newone"); !strings.Contains(out, "added main") {
+		t.Errorf("sync --wait output: %s", out)
+	}
+	if out := fx.ok("mirror", "sync", "newone", "--wait"); !strings.Contains(out, "added main") {
+		t.Errorf("sync NAME --wait output: %s", out)
+	}
+	if len(fm.waited) != 2 {
+		t.Errorf("waited = %v, want two", fm.waited)
+	}
+	// A mirror already syncing is said so, and --wait joins it.
+	fm.busy = true
+	if out := fx.ok("mirror", "sync", "newone"); !strings.Contains(out, "newone is already syncing") {
+		t.Errorf("busy sync output: %s", out)
+	}
+	if out := fx.ok("mirror", "sync", "newone", "--wait"); !strings.Contains(out, "joined the sync already in progress") || !strings.Contains(out, "added main") {
+		t.Errorf("busy sync --wait output: %s", out)
+	}
+	fm.busy = false
 
 	fx.ok("mirror", "del", "newone")
 	data, _ = os.ReadFile(path)
@@ -233,7 +267,7 @@ func TestOutputIsTerminalSafe(t *testing.T) {
 	check("mirror list", fx.ok("mirror", "list"))
 	check("repo list", fx.ok("repo", "list"))
 	check("repo show", fx.ok("repo", "show", "upstream"))
-	_, errs, _ := fx.run("mirror", "sync", "upstream")
+	_, errs, _ := fx.run("mirror", "sync", "--wait", "upstream")
 	check("mirror sync error", errs)
 }
 

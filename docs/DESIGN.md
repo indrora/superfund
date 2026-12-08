@@ -659,6 +659,8 @@ tips are deduplicated by zoekt anyway. The cap is configurable down from 64 but 
   that is already syncing joins that sync rather than starting another. Syncs run under the
   service's context, not the asker's, so an admin's session ending doesn't cancel one; the
   server's shutdown cancels them all and waits for them.
+- `functl mirror sync NAME` starts a sync and returns at once. With `--wait` it stays for the
+  result and shows what changed; if the session ends first, the sync carries on.
 
 ### 11.2 Sync algorithm (never lose anything)
 
