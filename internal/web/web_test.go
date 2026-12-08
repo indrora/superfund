@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +46,9 @@ type fixture struct {
 	repos  *repo.Manager
 	root   string
 	search *search.Service
+	// mirrorInfo, when set, answers the server's MirrorInfo. It is atomic
+	// so a test can set it after the server starts without a data race.
+	mirrorInfo *atomic.Pointer[func(string) (MirrorInfo, bool)]
 }
 
 // newFixture starts a web server with two repos: "demo" (public, with a
@@ -110,7 +114,14 @@ func newFixture(t *testing.T, tweaks ...func(*config.Config)) *fixture {
 			t.Fatal(err)
 		}
 	}
+	mirrorInfo := new(atomic.Pointer[func(string) (MirrorInfo, bool)])
 	s, err := New(Options{
+		MirrorInfo: func(name string) (MirrorInfo, bool) {
+			if fn := mirrorInfo.Load(); fn != nil {
+				return (*fn)(name)
+			}
+			return MirrorInfo{}, false
+		},
 		Search:     searchSvc,
 		Archives:   archives,
 		Repos:      repos,
@@ -126,7 +137,7 @@ func newFixture(t *testing.T, tweaks ...func(*config.Config)) *fixture {
 	}
 	hs := httptest.NewServer(s.Handler())
 	t.Cleanup(hs.Close)
-	return &fixture{srv: hs, repos: repos, root: root, search: searchSvc}
+	return &fixture{srv: hs, repos: repos, root: root, search: searchSvc, mirrorInfo: mirrorInfo}
 }
 
 // populate makes two commits in a scratch worktree and fetches them into
@@ -209,6 +220,35 @@ func reject(t *testing.T, body string, bad ...string) {
 		if strings.Contains(body, b) {
 			t.Errorf("body contains %q", b)
 		}
+	}
+}
+
+// A mirror's page shows its sync status, and why it is out of sync. The
+// reason is upstream-supplied text, so it must arrive escaped.
+func TestMirrorStatusLine(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.repos.Update("demo", func(m *repo.Meta) error { m.Mirror = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// Each change stores a new closure over a copy, so the handler never
+	// reads a value the test is writing.
+	set := func(info MirrorInfo) {
+		fn := func(name string) (MirrorInfo, bool) { return info, name == "demo" }
+		f.mirrorInfo.Store(&fn)
+	}
+	info := MirrorInfo{Upstream: "https://example.com/x.git", Status: "in sync",
+		LastSync: time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)}
+	set(info)
+
+	_, body := f.get(t, "/repo/demo")
+	expect(t, body, "Mirror of <code>https://example.com/x.git</code>", "last synced", "· in sync")
+
+	info.Status, info.Reason = "out of sync", `last sync failed: <script>x</script>`
+	set(info)
+	_, body = f.get(t, "/repo/demo")
+	expect(t, body, `<span class="del" title="last sync failed: &lt;script&gt;x&lt;/script&gt;">out of sync</span>`)
+	if strings.Contains(body, "<script>x") {
+		t.Error("upstream text reached the page unescaped")
 	}
 }
 

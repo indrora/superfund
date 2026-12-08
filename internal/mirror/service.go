@@ -261,15 +261,37 @@ type Status struct {
 	Config  config.MirrorConfig
 	State   State
 	Running bool
+	// Sync is State.Status at the time of the call; Reason says why when
+	// it is OutOfSync.
+	Sync   SyncStatus
+	Reason string
+}
+
+// MirrorStatus returns one configured mirror's status.
+func (s *Service) MirrorStatus(name string) (Status, error) {
+	m, _, ok := s.mirrorConfig(name)
+	if !ok {
+		return Status{}, fmt.Errorf("%w: %s", ErrNotMirror, name)
+	}
+	return s.status(m, time.Now()), nil
+}
+
+func (s *Service) status(m config.MirrorConfig, now time.Time) Status {
+	// An unreadable state reads as zero: never synced. The next sync
+	// replaces it (see sync).
+	st, _ := s.State(m.Name)
+	out := Status{Config: m, State: st, Running: s.Running(m.Name)}
+	out.Sync, out.Reason = st.Status(now, out.Running)
+	return out
 }
 
 // List returns every configured mirror with its state, sorted by name.
 func (s *Service) List() []Status {
 	cfg := s.opts.Config()
+	now := time.Now()
 	out := make([]Status, 0, len(cfg.Repos.Mirror))
 	for _, m := range cfg.Repos.Mirror {
-		st, _ := s.State(m.Name)
-		out = append(out, Status{Config: m, State: st, Running: s.Running(m.Name)})
+		out = append(out, s.status(m, now))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Config.Name < out[j].Config.Name })
 	return out

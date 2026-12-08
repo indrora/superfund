@@ -46,14 +46,9 @@ func mirrorList(c *call) error {
 	tw := c.table()
 	fmt.Fprintf(tw, "NAME\tUPSTREAM\tCADENCE\tLAST SYNC\tNEXT\tSTATUS\n")
 	for _, s := range list {
-		status := "ok"
-		switch {
-		case s.Running:
-			status = "syncing"
-		case s.State.LastAttempt.IsZero():
-			status = "never synced"
-		case s.State.LastError != "":
-			status = "failing: " + s.State.LastError
+		status := string(s.Sync)
+		if s.Reason != "" {
+			status += ": " + s.Reason
 		}
 		next := "now"
 		if s.State.NextSync.After(time.Now()) {
@@ -256,12 +251,15 @@ func mirrorStatus(b *Backend) string {
 		return "off"
 	}
 	list := b.Mirrors.List()
-	var failing []string
+	var outOfSync, syncing []string
 	var next time.Time
 	nextName := ""
 	for _, s := range list {
-		if s.State.LastError != "" {
-			failing = append(failing, s.Config.Name)
+		switch s.Sync {
+		case mirror.OutOfSync:
+			outOfSync = append(outOfSync, s.Config.Name)
+		case mirror.Syncing:
+			syncing = append(syncing, s.Config.Name)
 		}
 		if nextName == "" || s.State.NextSync.Before(next) {
 			next, nextName = s.State.NextSync, s.Config.Name
@@ -275,8 +273,11 @@ func mirrorStatus(b *Backend) string {
 		}
 		out += fmt.Sprintf(", next %s %s", nextName, when)
 	}
-	if len(failing) > 0 {
-		out += ", failing: " + strings.Join(failing, ", ")
+	if len(syncing) > 0 {
+		out += ", syncing: " + strings.Join(syncing, ", ")
+	}
+	if len(outOfSync) > 0 {
+		out += ", out of sync: " + strings.Join(outOfSync, ", ")
 	}
 	return out
 }

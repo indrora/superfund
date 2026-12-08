@@ -722,7 +722,14 @@ config, clears `meta.mirror`, and keeps all refs. From then on it is pushable.
 - `functl mirror del NAME` stops mirroring but **keeps the repository read-only**, because
   deleting a mirror's data is too easy to do by accident. Use `mirror convert` to make it
   pushable, or `repo delete` to trash it.
-- The repo page shows the upstream, the last successful sync and the last error.
+- **Sync status.** Each mirror is *never synced*, *syncing*, *in sync* or *out of sync*.
+  Out of sync means the last sync failed, or a sync is more than 5 minutes overdue (the
+  server was down, or the scheduler fell behind), so the mirror may lag its upstream by more
+  than its cadence. The status is derived from the stored state and the clock each time it
+  is shown, never stored: a stored "in sync" would go on claiming so through an outage.
+  `functl mirror list` shows it with the reason, `functl status` names the mirrors syncing
+  and out of sync, and the repo page shows it with the reason on hover.
+- The repo page shows the upstream, the last successful sync and the sync status.
 
 ---
 

@@ -51,6 +51,7 @@ func (f *fakeMirrors) List() []mirror.Status {
 		if f.lastError != "" {
 			st.State.LastAttempt, st.State.LastError = time.Now(), f.lastError
 		}
+		st.Sync, st.Reason = st.State.Status(time.Now(), false)
 		out = append(out, st)
 	}
 	return out
@@ -234,7 +235,7 @@ func TestOutputCellsStayOneLine(t *testing.T) {
 	fm.lastError = "boom\nfake-repo\tok\r\nmore"
 	out := fx.ok("mirror", "list")
 	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
-	if len(lines) != 2 || !strings.Contains(out, "failing: boom⏎fake-repo ok⏎more") {
+	if len(lines) != 2 || !strings.Contains(out, "out of sync: last sync failed: boom⏎fake-repo ok⏎more") {
 		t.Fatalf("mirror list has a forged row or lost the error:\n%s", out)
 	}
 
