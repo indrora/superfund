@@ -115,7 +115,7 @@ func New(b Backend) *Functl {
 
 		{group: "Mirrors", path: "mirror list", help: "list mirrors with their last and next sync", run: mirrorList},
 		{group: "Mirrors", path: "mirror add", args: "<name> <upstream> [--cadence 6h] [--timestamp] [--timestamp-branch main,dev] [--token-env VAR | --token-file F | --ssh-key K --ssh-known-hosts H]", help: "mirror an upstream (edits config.toml)", run: mirrorAdd},
-		{group: "Mirrors", path: "mirror sync", args: "<name>", help: "sync a mirror now and show what changed", run: mirrorSync},
+		{group: "Mirrors", path: "mirror sync", args: "<name> [--wait]", help: "start syncing a mirror now; --wait stays for the result", run: mirrorSync},
 		{group: "Mirrors", path: "mirror del", args: "<name>", help: "stop mirroring; the repository stays, read-only", run: mirrorDel},
 		{group: "Mirrors", path: "mirror convert", args: "<name>", help: "make a mirror an ordinary, pushable repository", run: mirrorConvert},
 

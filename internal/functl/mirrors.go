@@ -16,7 +16,10 @@ import (
 
 // Mirrorer is the part of the mirror service functl uses.
 type Mirrorer interface {
-	SyncNow(ctx context.Context, name string, actor events.Actor) (events.MirrorSyncData, error)
+	// Start begins a sync in the background; false if one was running.
+	Start(name string, actor events.Actor) (started bool, err error)
+	// SyncNow syncs and waits, joining a sync already running.
+	SyncNow(ctx context.Context, name string, actor events.Actor) (res events.MirrorSyncData, joined bool, err error)
 	List() []mirror.Status
 	Forget(name string) error
 }
@@ -44,30 +47,29 @@ func mirrorList(c *call) error {
 	}
 	cfg := c.b.Config()
 	tw := c.table()
-	fmt.Fprintf(tw, "NAME\tUPSTREAM\tCADENCE\tLAST SYNC\tNEXT\tSTATUS\n")
+	fmt.Fprintf(tw, "NAME\tUPSTREAM\tCADENCE\tLAST SYNC\tNEXT\tINDEXED\tSTATUS\n")
 	for _, s := range list {
-		status := "ok"
-		switch {
-		case s.Running:
-			status = "syncing"
-		case s.State.LastAttempt.IsZero():
-			status = "never synced"
-		case s.State.LastError != "":
-			status = "failing: " + s.State.LastError
+		status := string(s.Sync)
+		if s.Reason != "" {
+			status += ": " + s.Reason
 		}
 		next := "now"
 		if s.State.NextSync.After(time.Now()) {
 			next = "in " + time.Until(s.State.NextSync).Round(time.Minute).String()
 		}
 		row(tw, s.Config.Name, s.Config.Upstream,
-			cfg.MirrorCadence(&s.Config).String(), fmtTime(s.State.LastSuccess), next, status)
+			cfg.MirrorCadence(&s.Config).String(), fmtTime(s.State.LastSuccess), next,
+			indexCell(c.b, s.Config.Name), status)
 	}
 	return tw.Flush()
 }
 
-// mirror sync NAME
+// mirror sync NAME [--wait]: start a sync and return; with --wait, stay
+// for the result.
 func mirrorSync(c *call) error {
-	pos, err := c.noFlags(1, 1)
+	fs := flag.NewFlagSet("mirror sync", flag.ContinueOnError)
+	wait := fs.Bool("wait", false, "wait for the sync to finish and show what changed")
+	pos, err := c.parse(fs, 1, 1)
 	if err != nil {
 		return err
 	}
@@ -79,9 +81,29 @@ func mirrorSync(c *call) error {
 	if err != nil {
 		return err
 	}
+	if !*wait {
+		started, err := ms.Start(name, c.id.Actor())
+		if err != nil {
+			return err
+		}
+		if started {
+			c.printf("sync of %s started", name)
+		} else {
+			c.printf("%s is already syncing", name)
+		}
+		c.printf("; see `functl mirror list` or `functl log %s`, or use --wait\n", name)
+		return nil
+	}
 	c.printf("syncing %s...\n", name)
-	res, err := ms.SyncNow(c.ctx, name, c.id.Actor())
+	res, joined, err := ms.SyncNow(c.ctx, name, c.id.Actor())
+	if joined {
+		c.printf("(joined the sync already in progress)\n")
+	}
 	if err != nil {
+		if c.ctx.Err() != nil {
+			// The session ended, not the sync: it carries on in the server.
+			return fmt.Errorf("stopped waiting (%w); the sync carries on in the server", err)
+		}
 		return err
 	}
 	ev, err := events.New(events.TypeMirrorSync, name, c.id.Actor(), res)
@@ -156,15 +178,13 @@ func mirrorAdd(c *call) error {
 	c.publish(events.TypeMirrorAdd, name, events.ChangeData{After: m.Upstream})
 	c.printf("added mirror %s of %s\n", name, m.Upstream)
 
-	// The first sync can take a while; don't hold the session for it.
-	actor := c.id.Actor()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
-		defer cancel()
-		if _, err := ms.SyncNow(ctx, name, actor); err != nil {
-			c.b.Log.Warn("first mirror sync failed", "mirror", name, "err", err)
-		}
-	}()
+	// Sync at once rather than at the scheduler's next pick. The sync can
+	// take a while, so it runs in the mirror service: it outlives this
+	// session, and the server's shutdown waits for it.
+	if _, err := ms.Start(name, c.id.Actor()); err != nil {
+		// The mirror is added; the scheduler will sync it.
+		return fmt.Errorf("mirror added, but its first sync didn't start: %w", err)
+	}
 	c.printf("first sync started; see `functl mirror list` or `functl log %s`\n", name)
 	return nil
 }
@@ -256,12 +276,15 @@ func mirrorStatus(b *Backend) string {
 		return "off"
 	}
 	list := b.Mirrors.List()
-	var failing []string
+	var outOfSync, syncing []string
 	var next time.Time
 	nextName := ""
 	for _, s := range list {
-		if s.State.LastError != "" {
-			failing = append(failing, s.Config.Name)
+		switch s.Sync {
+		case mirror.OutOfSync:
+			outOfSync = append(outOfSync, s.Config.Name)
+		case mirror.Syncing:
+			syncing = append(syncing, s.Config.Name)
 		}
 		if nextName == "" || s.State.NextSync.Before(next) {
 			next, nextName = s.State.NextSync, s.Config.Name
@@ -275,8 +298,11 @@ func mirrorStatus(b *Backend) string {
 		}
 		out += fmt.Sprintf(", next %s %s", nextName, when)
 	}
-	if len(failing) > 0 {
-		out += ", failing: " + strings.Join(failing, ", ")
+	if len(syncing) > 0 {
+		out += ", syncing: " + strings.Join(syncing, ", ")
+	}
+	if len(outOfSync) > 0 {
+		out += ", out of sync: " + strings.Join(outOfSync, ", ")
 	}
 	return out
 }

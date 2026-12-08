@@ -498,3 +498,54 @@ func TestBuildAbandonedWhileDraining(t *testing.T) {
 		t.Errorf("build error = %v, want ErrInUse", err)
 	}
 }
+
+// IndexStatus follows a repo from never indexed, through waiting, queued
+// and indexing, to indexed.
+func TestIndexStatus(t *testing.T) {
+	f := newFixture(t)
+	f.commit("r", "main", map[string]string{"a.txt": "needle\n"}, t0)
+	if st := f.svc.IndexStatus("r"); st.Indexed || st.Queue != QueueIdle {
+		t.Fatalf("fresh repo: %+v", st)
+	}
+
+	f.svc.schedule("r", false, time.Hour)
+	if st := f.svc.IndexStatus("r"); st.Queue != QueueWaiting {
+		t.Errorf("debouncing: queue = %q", st.Queue)
+	}
+	f.svc.enqueueNow("r", false) // ends the debounce
+	if st := f.svc.IndexStatus("r"); st.Queue != QueueQueued {
+		t.Errorf("queued: queue = %q", st.Queue)
+	}
+	if name, _, ok := f.svc.next(); !ok || name != "r" {
+		t.Fatalf("next = %q, %v", name, ok)
+	}
+
+	// Park the build to look at the status mid-run.
+	orig := buildIndex
+	t.Cleanup(func() { buildIndex = orig })
+	inBuild, release := make(chan struct{}), make(chan struct{})
+	buildIndex = func(ctx context.Context, dir, name string, r *git.Repository, refs []selectedRef) (int, error) {
+		close(inBuild)
+		<-release
+		return orig(ctx, dir, name, r, refs)
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.svc.IndexRepo(context.Background(), "r", false) }()
+	<-inBuild
+	// A change during the run queues another; the run in progress shows.
+	f.svc.enqueueNow("r", false)
+	if st := f.svc.IndexStatus("r"); st.Queue != QueueIndexing {
+		t.Errorf("mid-build: queue = %q", st.Queue)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	st := f.svc.IndexStatus("r")
+	if !st.Indexed || st.Last.IndexedAt.IsZero() || st.Last.Docs != 1 {
+		t.Errorf("after the run: %+v", st)
+	}
+	if st.Queue != QueueQueued {
+		t.Errorf("after the run, with a change queued: queue = %q", st.Queue)
+	}
+}

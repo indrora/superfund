@@ -120,9 +120,16 @@ func New(opts Options) (*Server, error) {
 
 // MirrorInfo is what a mirror's pages show about its upstream.
 type MirrorInfo struct {
-	Upstream  string
-	LastSync  time.Time
-	LastError string
+	Upstream string
+	LastSync time.Time
+	// Status is the mirror's sync status ("in sync", "syncing", "out of
+	// sync", "never synced"); Reason says why when it is out of sync.
+	Status string
+	Reason string
+	// Indexed is when search last indexed the mirror (zero: never);
+	// Indexing is "waiting", "queued" or "indexing" while a run is pending.
+	Indexed  time.Time
+	Indexing string
 }
 
 // Handler is the http.Handler to serve.

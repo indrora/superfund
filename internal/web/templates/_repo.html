@@ -9,8 +9,9 @@
   </h1>
   {{with .Repo.Description}}<p class="desc">{{.}}</p>{{end}}
   {{with .Mirror}}<p class="desc mirrorinfo">Mirror of <code>{{.Upstream}}</code>
-    {{- if not .LastSync.IsZero}} · synced {{template "time" .LastSync}}{{else}} · not synced yet{{end}}
-    {{- if .LastError}} · <span class="del" title="{{.LastError}}">last sync failed</span>{{end}}</p>{{end}}
+    {{- if not .LastSync.IsZero}} · last synced {{template "time" .LastSync}}{{end}}
+    {{- with .Status}} · {{if eq . "out of sync"}}<span class="del" title="{{$.Mirror.Reason}}">out of sync</span>{{else}}{{.}}{{end}}{{end}}
+    {{- if .Indexing}} · search: {{.Indexing}}{{else if not .Indexed.IsZero}} · indexed {{template "time" .Indexed}}{{end}}</p>{{end}}
 </div>
 <nav class="tabs">
   <a href="{{.URL "" ""}}"{{if eq .Tab "code"}} aria-current="page"{{end}}>Code</a>

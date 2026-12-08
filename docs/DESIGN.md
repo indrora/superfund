@@ -654,7 +654,13 @@ tips are deduplicated by zoekt anyway. The cap is configurable down from 64 but 
 - Each mirror's cadence is its own `cadence`, else `repos.mirror_cadence`, with ±10% jitter.
 - `mirror/<name>/state.last_sync` survives restarts, so a server that was down syncs
   overdue mirrors at startup, staggered.
-- One sync per mirror at a time. `functl mirror sync NAME` runs it now.
+- One sync per mirror at a time. Every sync, whether the scheduler, `functl mirror sync` or
+  `functl mirror add` asked for it, is a task of the mirror service: asking for a mirror
+  that is already syncing joins that sync rather than starting another. Syncs run under the
+  service's context, not the asker's, so an admin's session ending doesn't cancel one; the
+  server's shutdown cancels them all and waits for them.
+- `functl mirror sync NAME` starts a sync and returns at once. With `--wait` it stays for the
+  result and shows what changed; if the session ends first, the sync carries on.
 
 ### 11.2 Sync algorithm (never lose anything)
 
@@ -718,11 +724,22 @@ config, clears `meta.mirror`, and keeps all refs. From then on it is pushable.
   Syncs time out after 30 minutes. Jitter is ±10% with a floor of 1 minute.
 - `functl mirror add NAME URL [--cadence --timestamp --timestamp-branch a,b --token-env
   --token-file --ssh-key --ssh-known-hosts]` refuses names of existing repos before touching
-  `config.toml`. It starts the first sync in the background.
+  `config.toml`. It starts the first sync at once rather than waiting for the scheduler.
 - `functl mirror del NAME` stops mirroring but **keeps the repository read-only**, because
   deleting a mirror's data is too easy to do by accident. Use `mirror convert` to make it
   pushable, or `repo delete` to trash it.
-- The repo page shows the upstream, the last successful sync and the last error.
+- **Sync status.** Each mirror is *never synced*, *syncing*, *in sync* or *out of sync*.
+  Out of sync means the last sync failed, or a sync is more than 5 minutes overdue (the
+  server was down, or the scheduler fell behind), so the mirror may lag its upstream by more
+  than its cadence. The status is derived from the stored state and the clock each time it
+  is shown, never stored: a stored "in sync" would go on claiming so through an outage.
+  `functl mirror list` shows it with the reason, `functl status` names the mirrors syncing
+  and out of sync, and the repo page shows it with the reason on hover.
+- The repo page shows the upstream, the last successful sync and the sync status.
+- **Index status.** Mirrors show when search last indexed them or, while a run is pending,
+  where it stands: *waiting* (debouncing after a change), *queued* (waiting for a worker) or
+  *indexing*. `functl mirror list` has an INDEXED column with the same, marking a failed
+  last run; the repo page shows it after the sync status.
 
 ---
 

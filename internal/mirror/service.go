@@ -30,6 +30,9 @@ const (
 // ErrNotMirror is returned for a name that isn't a configured mirror.
 var ErrNotMirror = errors.New("not a configured mirror")
 
+// ErrStopped is returned for a sync asked for after the service shut down.
+var ErrStopped = errors.New("the mirror service has shut down")
+
 // Options are the service's dependencies.
 type Options struct {
 	Repos  *repo.Manager
@@ -44,13 +47,31 @@ type Service struct {
 	opts Options
 	log  *log.Logger
 
-	mu      sync.Mutex
-	running map[string]bool
+	mu sync.Mutex
+	// running holds the sync in progress for each mirror. A mirror has at
+	// most one: the scheduler, functl and mirror add all go through start,
+	// which joins a running sync instead of starting a second.
+	running map[string]*run
 	// next is when each mirror is due again according to its last attempt
 	// in this process. It backs up the stored state: if that can't be read
 	// or saved, the mirror would look never-synced and be picked on every
 	// tick, ahead of every other mirror.
 	next map[string]time.Time
+
+	// Every sync runs under ctx, not its caller's context, so an admin's
+	// session ending doesn't cancel a sync it started. cancel ends them all
+	// when Run returns; wg tracks them so Run returns only after they end.
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	stopped bool // set when Run returns; start refuses after it
+}
+
+// run is one sync in progress. res and err are set before done closes.
+type run struct {
+	done chan struct{}
+	res  events.MirrorSyncData
+	err  error
 }
 
 // New makes the service. Call Run to start scheduling.
@@ -61,23 +82,26 @@ func New(opts Options) (*Service, error) {
 	if opts.Log == nil {
 		opts.Log = log.Default()
 	}
-	return &Service{opts: opts, log: opts.Log, running: map[string]bool{}, next: map[string]time.Time{}}, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Service{opts: opts, log: opts.Log, running: map[string]*run{}, next: map[string]time.Time{},
+		ctx: ctx, cancel: cancel}, nil
 }
 
-// Run schedules syncs until ctx ends. The mirror list and cadences are read
-// from the config on every tick, so reloads apply without a restart.
+// Run schedules syncs until ctx ends, then cancels every sync in progress,
+// however it was started, and waits for them. The mirror list and cadences
+// are read from the config on every tick, so reloads apply without a
+// restart.
 func (s *Service) Run(ctx context.Context) {
+	stop := context.AfterFunc(ctx, s.cancel)
+	defer stop()
+	defer s.shutdown() // runs before stop: defers are last in, first out
 	t := time.NewTicker(tick)
 	defer t.Stop()
-	var wg sync.WaitGroup
-	defer wg.Wait()
 	for {
 		if name := s.nextDue(time.Now()); name != "" {
-			wg.Go(func() {
-				if _, err := s.sync(ctx, name, events.SystemActor); err != nil && ctx.Err() == nil {
-					s.log.Warn("mirror sync failed", "mirror", name, "err", err)
-				}
-			})
+			if _, _, err := s.start(name, events.SystemActor); err != nil && ctx.Err() == nil {
+				s.log.Warn("mirror: sync not started", "mirror", name, "err", err)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -94,7 +118,7 @@ func (s *Service) nextDue(now time.Time) string {
 	for i := range cfg.Repos.Mirror {
 		name := cfg.Repos.Mirror[i].Name
 		s.mu.Lock()
-		busy, tried := s.running[name], s.next[name]
+		busy, tried := s.running[name] != nil, s.next[name]
 		s.mu.Unlock()
 		if busy {
 			continue
@@ -126,17 +150,80 @@ func (s *Service) State(name string) (State, error) {
 	return st, err
 }
 
-// SyncNow syncs a mirror immediately and waits for the result (functl
-// mirror sync). It waits for a sync already in progress to finish first.
-func (s *Service) SyncNow(ctx context.Context, name string, actor events.Actor) (events.MirrorSyncData, error) {
-	return s.sync(ctx, name, actor)
+// Start begins a sync of name in the background and returns at once
+// (functl mirror sync, mirror add). started is false when a sync of name
+// was already running; that one carries on and no second is started.
+func (s *Service) Start(name string, actor events.Actor) (started bool, err error) {
+	_, started, err = s.start(name, actor)
+	return started, err
+}
+
+// SyncNow syncs name and waits for the result (functl mirror sync --wait).
+// If a sync of name is already running it waits for that one instead and
+// reports joined. When ctx ends first SyncNow returns ctx's error, but the
+// sync goes on: it belongs to the service, not to the caller.
+func (s *Service) SyncNow(ctx context.Context, name string, actor events.Actor) (res events.MirrorSyncData, joined bool, err error) {
+	r, started, err := s.start(name, actor)
+	if err != nil {
+		return events.MirrorSyncData{}, false, err
+	}
+	select {
+	case <-r.done:
+		return r.res, !started, r.err
+	case <-ctx.Done():
+		return events.MirrorSyncData{}, !started, ctx.Err()
+	}
+}
+
+// start returns the sync of name in progress, starting one if there is
+// none. started reports which.
+func (s *Service) start(name string, actor events.Actor) (r *run, started bool, err error) {
+	if _, _, ok := s.mirrorConfig(name); !ok {
+		return nil, false, fmt.Errorf("%w: %s", ErrNotMirror, name)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r := s.running[name]; r != nil {
+		return r, false, nil
+	}
+	if s.stopped {
+		return nil, false, ErrStopped
+	}
+	r = &run{done: make(chan struct{})}
+	s.running[name] = r
+	// Added under mu, after the stopped check: shutdown sets stopped
+	// under mu before it waits, so no Add can race its Wait.
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		r.res, r.err = s.sync(s.ctx, name, actor)
+		if r.err != nil && s.ctx.Err() == nil {
+			s.log.Warn("mirror sync failed", "mirror", name, "err", r.err)
+		}
+		// Off the list before done closes, so a caller woken by done
+		// sees Running false.
+		s.mu.Lock()
+		delete(s.running, name)
+		s.mu.Unlock()
+		close(r.done)
+	}()
+	return r, true, nil
+}
+
+// shutdown refuses new syncs, cancels those running and waits for them.
+func (s *Service) shutdown() {
+	s.mu.Lock()
+	s.stopped = true
+	s.mu.Unlock()
+	s.cancel()
+	s.wg.Wait()
 }
 
 // Running reports whether a sync of name is in progress.
 func (s *Service) Running(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.running[name]
+	return s.running[name] != nil
 }
 
 func (s *Service) mirrorConfig(name string) (config.MirrorConfig, *config.Config, bool) {
@@ -150,20 +237,13 @@ func (s *Service) mirrorConfig(name string) (config.MirrorConfig, *config.Config
 }
 
 // sync runs one sync of name: lock the repo, fetch and apply, record state,
-// publish a mirror.sync event if anything changed or it failed.
+// publish a mirror.sync event if anything changed or it failed. Callers go
+// through start, which keeps it to one at a time per mirror.
 func (s *Service) sync(ctx context.Context, name string, actor events.Actor) (events.MirrorSyncData, error) {
 	m, cfg, ok := s.mirrorConfig(name)
 	if !ok {
 		return events.MirrorSyncData{}, fmt.Errorf("%w: %s", ErrNotMirror, name)
 	}
-	s.mu.Lock()
-	s.running[name] = true
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.running, name)
-		s.mu.Unlock()
-	}()
 
 	// The repo lock serializes this with pushes, renames and deletes, and
 	// with another sync of the same mirror.
@@ -261,15 +341,37 @@ type Status struct {
 	Config  config.MirrorConfig
 	State   State
 	Running bool
+	// Sync is State.Status at the time of the call; Reason says why when
+	// it is OutOfSync.
+	Sync   SyncStatus
+	Reason string
+}
+
+// MirrorStatus returns one configured mirror's status.
+func (s *Service) MirrorStatus(name string) (Status, error) {
+	m, _, ok := s.mirrorConfig(name)
+	if !ok {
+		return Status{}, fmt.Errorf("%w: %s", ErrNotMirror, name)
+	}
+	return s.status(m, time.Now()), nil
+}
+
+func (s *Service) status(m config.MirrorConfig, now time.Time) Status {
+	// An unreadable state reads as zero: never synced. The next sync
+	// replaces it (see sync).
+	st, _ := s.State(m.Name)
+	out := Status{Config: m, State: st, Running: s.Running(m.Name)}
+	out.Sync, out.Reason = st.Status(now, out.Running)
+	return out
 }
 
 // List returns every configured mirror with its state, sorted by name.
 func (s *Service) List() []Status {
 	cfg := s.opts.Config()
+	now := time.Now()
 	out := make([]Status, 0, len(cfg.Repos.Mirror))
 	for _, m := range cfg.Repos.Mirror {
-		st, _ := s.State(m.Name)
-		out = append(out, Status{Config: m, State: st, Running: s.Running(m.Name)})
+		out = append(out, s.status(m, now))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Config.Name < out[j].Config.Name })
 	return out

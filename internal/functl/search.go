@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/indrora/superfund/internal/events"
+	"github.com/indrora/superfund/internal/search"
 )
 
 // Indexer is the part of the search service functl uses.
@@ -12,6 +13,26 @@ type Indexer interface {
 	Reindex(name string) error
 	// QueueDepth reports debouncing, queued and running index runs.
 	QueueDepth() (pending, queued, running int)
+	// IndexStatus reports a repo's last index run and queue position.
+	IndexStatus(name string) search.IndexStatus
+}
+
+// indexCell describes a repo's search index for a table cell: the queue
+// position while a run is pending or running, else when it last indexed.
+func indexCell(b *Backend, name string) string {
+	if b.Search == nil {
+		return "off"
+	}
+	st := b.Search.IndexStatus(name)
+	switch {
+	case st.Queue != search.QueueIdle:
+		return st.Queue
+	case !st.Indexed:
+		return "never"
+	case st.Last.Error != "":
+		return fmtTime(st.Last.IndexedAt) + " (failed)"
+	}
+	return fmtTime(st.Last.IndexedAt)
 }
 
 // reindex: functl reindex [repo]
