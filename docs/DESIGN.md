@@ -736,6 +736,10 @@ config, clears `meta.mirror`, and keeps all refs. From then on it is pushable.
   `functl mirror list` shows it with the reason, `functl status` names the mirrors syncing
   and out of sync, and the repo page shows it with the reason on hover.
 - The repo page shows the upstream, the last successful sync and the sync status.
+- **Index status.** Mirrors show when search last indexed them or, while a run is pending,
+  where it stands: *waiting* (debouncing after a change), *queued* (waiting for a worker) or
+  *indexing*. `functl mirror list` has an INDEXED column with the same, marking a failed
+  last run; the repo page shows it after the sync status.
 
 ---
 

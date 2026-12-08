@@ -198,8 +198,13 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 			if err != nil {
 				return web.MirrorInfo{}, false
 			}
-			return web.MirrorInfo{Upstream: st.Config.Upstream, LastSync: st.State.LastSuccess,
-				Status: string(st.Sync), Reason: st.Reason}, true
+			mi := web.MirrorInfo{Upstream: st.Config.Upstream, LastSync: st.State.LastSuccess,
+				Status: string(st.Sync), Reason: st.Reason}
+			if a.Search != nil {
+				ix := a.Search.IndexStatus(name)
+				mi.Indexed, mi.Indexing = ix.Last.IndexedAt, ix.Queue
+			}
+			return mi, true
 		},
 		// A commit signature is "verified" when it's made by a key that
 		// may push here: the keys file or an admin key.

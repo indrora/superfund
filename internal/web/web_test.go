@@ -250,6 +250,22 @@ func TestMirrorStatusLine(t *testing.T) {
 	if strings.Contains(body, "<script>x") {
 		t.Error("upstream text reached the page unescaped")
 	}
+
+	// Search status: when it last indexed, or where a pending run stands.
+	if strings.Contains(body, "indexed") || strings.Contains(body, "search:") {
+		t.Error("index status shown for a mirror never indexed")
+	}
+	info.Indexed = time.Date(2026, 12, 7, 9, 5, 0, 0, time.UTC)
+	set(info)
+	_, body = f.get(t, "/repo/demo")
+	expect(t, body, "· indexed")
+	info.Indexing = "indexing"
+	set(info)
+	_, body = f.get(t, "/repo/demo")
+	expect(t, body, "· search: indexing")
+	if strings.Contains(body, "· indexed") {
+		t.Error("shows both a pending run and the last one")
+	}
 }
 
 func TestPages(t *testing.T) {

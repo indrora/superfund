@@ -47,7 +47,7 @@ func mirrorList(c *call) error {
 	}
 	cfg := c.b.Config()
 	tw := c.table()
-	fmt.Fprintf(tw, "NAME\tUPSTREAM\tCADENCE\tLAST SYNC\tNEXT\tSTATUS\n")
+	fmt.Fprintf(tw, "NAME\tUPSTREAM\tCADENCE\tLAST SYNC\tNEXT\tINDEXED\tSTATUS\n")
 	for _, s := range list {
 		status := string(s.Sync)
 		if s.Reason != "" {
@@ -58,7 +58,8 @@ func mirrorList(c *call) error {
 			next = "in " + time.Until(s.State.NextSync).Round(time.Minute).String()
 		}
 		row(tw, s.Config.Name, s.Config.Upstream,
-			cfg.MirrorCadence(&s.Config).String(), fmtTime(s.State.LastSuccess), next, status)
+			cfg.MirrorCadence(&s.Config).String(), fmtTime(s.State.LastSuccess), next,
+			indexCell(c.b, s.Config.Name), status)
 	}
 	return tw.Flush()
 }

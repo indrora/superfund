@@ -44,6 +44,9 @@ type Service struct {
 	mu      sync.Mutex
 	tasks   map[string]*task // runs not started yet, at most one per repo
 	running int
+	// indexing counts the runs of each repo that hold its lock now (at
+	// most one; a count keeps a direct IndexRepo call honest too).
+	indexing map[string]int
 	// queue holds the repos waiting for a worker, oldest first. A queued
 	// repo has a task with no timer, and a queued task absorbs further
 	// calls, so each repo is in it at most once: it is bounded by the
@@ -80,7 +83,7 @@ func New(opts Options) (*Service, error) {
 	}
 	return &Service{
 		opts: opts, log: opts.Log, searcher: s,
-		tasks: map[string]*task{}, wake: make(chan struct{}, 1),
+		tasks: map[string]*task{}, indexing: map[string]int{}, wake: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -286,6 +289,42 @@ func (s *Service) QueueDepth() (pending, queued, running int) {
 // State returns what was last indexed for a repo.
 func (s *Service) State(name string) (State, bool) { return loadState(s.opts.Store, name) }
 
+// Where a repo stands in the index queue (IndexStatus.Queue).
+const (
+	QueueIdle     = ""         // nothing pending
+	QueueWaiting  = "waiting"  // a change came in; debouncing before queueing
+	QueueQueued   = "queued"   // waiting for a worker
+	QueueIndexing = "indexing" // a run is building its shards now
+)
+
+// IndexStatus is where a repo's search index stands.
+type IndexStatus struct {
+	// Last is the last finished run; Indexed is false if there was none.
+	Last    State
+	Indexed bool
+	// Queue is one of the Queue constants. A repo being indexed that has
+	// changed again reports indexing: that comes first.
+	Queue string
+}
+
+// IndexStatus reports when a repo was last indexed and whether a run is
+// pending or in progress.
+func (s *Service) IndexStatus(name string) IndexStatus {
+	last, ok := s.State(name)
+	out := IndexStatus{Last: last, Indexed: ok}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch t := s.tasks[name]; {
+	case s.indexing[name] > 0:
+		out.Queue = QueueIndexing
+	case t != nil && t.timer != nil:
+		out.Queue = QueueWaiting
+	case t != nil:
+		out.Queue = QueueQueued
+	}
+	return out
+}
+
 func (s *Service) worker(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -315,6 +354,16 @@ func (s *Service) worker(ctx context.Context) {
 func (s *Service) IndexRepo(ctx context.Context, name string, force bool) error {
 	unlock := s.locks.Lock(name)
 	defer unlock()
+	s.mu.Lock()
+	s.indexing[name]++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.indexing[name]--; s.indexing[name] <= 0 {
+			delete(s.indexing, name)
+		}
+		s.mu.Unlock()
+	}()
 	// Drop doesn't wait for builds (the event listener must not stall
 	// behind one), so a repo deleted or renamed away while this run worked
 	// would get its shards and state back. Check again at the end.
