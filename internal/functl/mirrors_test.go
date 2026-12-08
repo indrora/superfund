@@ -30,7 +30,7 @@ type fakeMirrors struct {
 	syncErr   error
 }
 
-func (f *fakeMirrors) SyncNow(_ context.Context, name string, _ events.Actor) (events.MirrorSyncData, error) {
+func (f *fakeMirrors) record(name string) {
 	f.mu.Lock()
 	f.synced = append(f.synced, name)
 	f.mu.Unlock()
@@ -38,10 +38,19 @@ func (f *fakeMirrors) SyncNow(_ context.Context, name string, _ events.Actor) (e
 	case f.syncCh <- name:
 	default:
 	}
+}
+
+func (f *fakeMirrors) Start(name string, _ events.Actor) (bool, error) {
+	f.record(name)
+	return true, nil
+}
+
+func (f *fakeMirrors) SyncNow(_ context.Context, name string, _ events.Actor) (events.MirrorSyncData, bool, error) {
+	f.record(name)
 	if f.syncErr != nil {
-		return events.MirrorSyncData{}, f.syncErr
+		return events.MirrorSyncData{}, false, f.syncErr
 	}
-	return events.MirrorSyncData{Added: []string{"main"}, Duration: "1s"}, nil
+	return events.MirrorSyncData{Added: []string{"main"}, Duration: "1s"}, false, nil
 }
 
 func (f *fakeMirrors) List() []mirror.Status {

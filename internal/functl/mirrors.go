@@ -16,7 +16,10 @@ import (
 
 // Mirrorer is the part of the mirror service functl uses.
 type Mirrorer interface {
-	SyncNow(ctx context.Context, name string, actor events.Actor) (events.MirrorSyncData, error)
+	// Start begins a sync in the background; false if one was running.
+	Start(name string, actor events.Actor) (started bool, err error)
+	// SyncNow syncs and waits, joining a sync already running.
+	SyncNow(ctx context.Context, name string, actor events.Actor) (res events.MirrorSyncData, joined bool, err error)
 	List() []mirror.Status
 	Forget(name string) error
 }
@@ -75,7 +78,7 @@ func mirrorSync(c *call) error {
 		return err
 	}
 	c.printf("syncing %s...\n", name)
-	res, err := ms.SyncNow(c.ctx, name, c.id.Actor())
+	res, _, err := ms.SyncNow(c.ctx, name, c.id.Actor())
 	if err != nil {
 		return err
 	}
@@ -151,15 +154,13 @@ func mirrorAdd(c *call) error {
 	c.publish(events.TypeMirrorAdd, name, events.ChangeData{After: m.Upstream})
 	c.printf("added mirror %s of %s\n", name, m.Upstream)
 
-	// The first sync can take a while; don't hold the session for it.
-	actor := c.id.Actor()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
-		defer cancel()
-		if _, err := ms.SyncNow(ctx, name, actor); err != nil {
-			c.b.Log.Warn("first mirror sync failed", "mirror", name, "err", err)
-		}
-	}()
+	// Sync at once rather than at the scheduler's next pick. The sync can
+	// take a while, so it runs in the mirror service: it outlives this
+	// session, and the server's shutdown waits for it.
+	if _, err := ms.Start(name, c.id.Actor()); err != nil {
+		// The mirror is added; the scheduler will sync it.
+		return fmt.Errorf("mirror added, but its first sync didn't start: %w", err)
+	}
 	c.printf("first sync started; see `functl mirror list` or `functl log %s`\n", name)
 	return nil
 }

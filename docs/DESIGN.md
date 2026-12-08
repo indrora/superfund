@@ -654,7 +654,11 @@ tips are deduplicated by zoekt anyway. The cap is configurable down from 64 but 
 - Each mirror's cadence is its own `cadence`, else `repos.mirror_cadence`, with ±10% jitter.
 - `mirror/<name>/state.last_sync` survives restarts, so a server that was down syncs
   overdue mirrors at startup, staggered.
-- One sync per mirror at a time. `functl mirror sync NAME` runs it now.
+- One sync per mirror at a time. Every sync, whether the scheduler, `functl mirror sync` or
+  `functl mirror add` asked for it, is a task of the mirror service: asking for a mirror
+  that is already syncing joins that sync rather than starting another. Syncs run under the
+  service's context, not the asker's, so an admin's session ending doesn't cancel one; the
+  server's shutdown cancels them all and waits for them.
 
 ### 11.2 Sync algorithm (never lose anything)
 
@@ -718,7 +722,7 @@ config, clears `meta.mirror`, and keeps all refs. From then on it is pushable.
   Syncs time out after 30 minutes. Jitter is ±10% with a floor of 1 minute.
 - `functl mirror add NAME URL [--cadence --timestamp --timestamp-branch a,b --token-env
   --token-file --ssh-key --ssh-known-hosts]` refuses names of existing repos before touching
-  `config.toml`. It starts the first sync in the background.
+  `config.toml`. It starts the first sync at once rather than waiting for the scheduler.
 - `functl mirror del NAME` stops mirroring but **keeps the repository read-only**, because
   deleting a mirror's data is too easy to do by accident. Use `mirror convert` to make it
   pushable, or `repo delete` to trash it.

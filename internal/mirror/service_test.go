@@ -2,6 +2,7 @@ package mirror
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -59,6 +60,105 @@ func TestSyncUnreadableState(t *testing.T) {
 	}
 	if got := s.nextDue(now); got != "" {
 		t.Errorf("nextDue after sync = %q, want nothing due", got)
+	}
+}
+
+// A mirror has one sync at a time however it is asked for: Start while one
+// runs joins it, and SyncNow waits for it rather than starting another.
+// A caller that stops waiting doesn't stop the sync.
+func TestStartJoinsRunningSync(t *testing.T) {
+	e := newEnv(t)
+	a := e.commit("a", plumbing.ZeroHash, e.clock)
+	e.setUp("refs/heads/main", a)
+	s := e.service("mirror")
+
+	if _, err := s.Start("nope", events.SystemActor); !errors.Is(err, ErrNotMirror) {
+		t.Errorf("Start of an unknown mirror: %v", err)
+	}
+
+	// Holding the repo lock parks the sync just after it starts.
+	unlock := e.repos.Lock("mirror")
+	started, err := s.Start("mirror", events.SystemActor)
+	if err != nil || !started {
+		t.Fatalf("Start = %v, %v", started, err)
+	}
+	if !s.Running("mirror") {
+		t.Error("not running after Start")
+	}
+	if st, _ := s.MirrorStatus("mirror"); st.Sync != Syncing {
+		t.Errorf("status while running = %q", st.Sync)
+	}
+	if started, err := s.Start("mirror", events.SystemActor); err != nil || started {
+		t.Errorf("second Start = %v, %v; want joined", started, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, joined, err := s.SyncNow(ctx, "mirror", events.SystemActor)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) || !joined {
+		t.Errorf("SyncNow that gave up = joined %v, %v", joined, err)
+	}
+
+	unlock()
+	res, joined, err := s.SyncNow(context.Background(), "mirror", events.SystemActor)
+	if err != nil || !joined {
+		t.Fatalf("SyncNow = joined %v, %v", joined, err)
+	}
+	if len(res.Added) != 1 {
+		t.Errorf("result = %+v, want main added", res)
+	}
+	if s.Running("mirror") {
+		t.Error("still running after the sync ended")
+	}
+	if got := e.refs()["refs/heads/main"]; got != a.String()[:7] {
+		t.Errorf("main = %q", got)
+	}
+	// Exactly one sync ran: the joined calls didn't start their own.
+	if st, _ := s.State("mirror"); st.LastSuccess.IsZero() {
+		t.Error("no successful sync recorded")
+	}
+
+	// With nothing running, SyncNow starts one of its own.
+	if _, joined, err := s.SyncNow(context.Background(), "mirror", events.SystemActor); err != nil || joined {
+		t.Errorf("idle SyncNow = joined %v, %v", joined, err)
+	}
+}
+
+// Run's shutdown covers every sync, including one an admin started: it is
+// cancelled and waited for, and later requests are refused.
+func TestShutdownWaitsForStartedSyncs(t *testing.T) {
+	e := newEnv(t)
+	e.setUp("refs/heads/main", e.commit("a", plumbing.ZeroHash, e.clock))
+	s := e.service("mirror")
+	ctx, stop := context.WithCancel(context.Background())
+	ran := make(chan struct{})
+	go func() { s.Run(ctx); close(ran) }()
+
+	unlock := e.repos.Lock("mirror")
+	if _, err := s.Start("mirror", events.Actor{Name: "admin"}); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	select {
+	case <-ran:
+		t.Fatal("Run returned while a sync was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case <-ran:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run didn't return after the sync could end")
+	}
+	if s.Running("mirror") {
+		t.Error("sync still listed after shutdown")
+	}
+	// The sync ran under the cancelled service context, so it failed
+	// rather than fetching.
+	if st, _ := s.State("mirror"); st.LastError == "" {
+		t.Errorf("state after a cancelled sync = %+v", st)
+	}
+	if _, err := s.Start("mirror", events.SystemActor); !errors.Is(err, ErrStopped) {
+		t.Errorf("Start after shutdown: %v", err)
 	}
 }
 
