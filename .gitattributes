@@ -1,0 +1,9 @@
+# Line endings that must be LF on every platform, whatever core.autocrlf says.
+#
+# gofmt's canonical form is LF: with CRLF checkouts (Git for Windows defaults
+# to core.autocrlf=true) `gofmt -l` lists every file and `just fmt-check`
+# fails. The Justfile's recipes are sh scripts, which must not carry CRs.
+*.go     text eol=lf
+go.mod   text eol=lf
+go.sum   text eol=lf
+Justfile text eol=lf
