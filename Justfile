@@ -44,7 +44,16 @@ http_port := if cfg_http_port != "" { cfg_http_port } else { env_var_or_default(
 ssh_port := if cfg_ssh_port != "" { cfg_ssh_port } else { env_var_or_default("SUPERFUND_SSH_PORT", "2323") }
 log_level := env_var_or_default("SUPERFUND_LOG_LEVEL", "info")
 air_version := "v1.67.5"
-ssh_opts := "-i " + dev + "/admin_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=" + dev + "/known_hosts -o LogLevel=ERROR"
+# The dev users: push keys that are not admins. dev-init makes a key for each
+# (./dev/NAME_key) and lists it in the keyfile. Names must be plain words.
+dev_users := "user user2 user3"
+# Which dev user `just functl-user` and `just ssh-user` act as. Override it on
+# the command line: `just user=user2 functl-user help`.
+user := "user"
+# SSH as the dev admin (ssh_opts) or as a dev user (user_ssh_opts).
+ssh_common := "-o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=" + dev + "/known_hosts -o LogLevel=ERROR"
+ssh_opts := "-i " + dev + "/admin_key " + ssh_common
+user_ssh_opts := "-i " + dev + "/" + user + "_key " + ssh_common
 
 # List recipes.
 default:
@@ -102,7 +111,7 @@ clean:
 
 # --- dev instance ------------------------------------------------------------
 
-# Create ./dev with a config, an admin key and an empty keyfile (idempotent).
+# Create ./dev with a config, an admin key and a few non-admin push keys (idempotent).
 [script("sh")]
 dev-init:
     set -eu
@@ -111,6 +120,30 @@ dev-init:
         ssh-keygen -q -t ed25519 -N "" -C superfund-dev-admin -f {{dev}}/admin_key
     fi
     touch {{dev}}/my_keys
+    # A few keys that may push but are not admins, for trying what a normal
+    # user sees (`just functl-user`, `just ssh-user`) and for telling users
+    # apart (.push-keys). They go in the keyfile, not in admin_keys. This also
+    # runs for a ./dev made before the keys existed; the server watches the
+    # keyfile, so no restart is needed.
+    for name in {{dev_users}}; do
+        # The name becomes a file name and a key comment: keep it a plain word.
+        case "$name" in
+            *[!A-Za-z0-9_-]*) echo "bad dev user name: $name" >&2; exit 1 ;;
+        esac
+        key="{{dev}}/${name}_key"
+        if [ ! -f "$key" ]; then
+            ssh-keygen -q -t ed25519 -N "" -C "superfund-dev-$name" -f "$key"
+        fi
+        # Match on the key itself (field 2), so a re-run never adds it twice.
+        pub="$(cut -d' ' -f2 "$key.pub")"
+        if [ -z "$pub" ]; then echo "$key.pub is empty or unreadable" >&2; exit 1; fi
+        if ! grep -qF -- "$pub" {{dev}}/my_keys; then
+            # Start on a fresh line even if the file doesn't end in a newline.
+            if [ -s {{dev}}/my_keys ] && [ -n "$(tail -c 1 {{dev}}/my_keys)" ]; then echo >> {{dev}}/my_keys; fi
+            cat "$key.pub" >> {{dev}}/my_keys
+            echo "added the dev user key $name to {{dev}}/my_keys"
+        fi
+    done
     if [ ! -f {{dev}}/config.toml ]; then
         cat > {{dev}}/config.toml <<EOF
     [server]
@@ -218,6 +251,24 @@ ssh *args:
 # Run functl as the dev admin, e.g. `just functl repo list`.
 functl *args:
     ssh {{ssh_opts}} -p {{ssh_port}} git@127.0.0.1 functl {{args}}
+
+# Fail early, with the choices, if `user` is not one of the dev users.
+[private]
+[script("sh")]
+_dev-user:
+    set -eu
+    if [ ! -f {{dev}}/{{user}}_key ]; then
+        echo "no key for dev user '{{user}}' (have: {{dev_users}}); run 'just dev-init'" >&2
+        exit 1
+    fi
+
+# Run a command over SSH as a dev user (a push key, not an admin).
+ssh-user *args: _dev-user
+    ssh {{user_ssh_opts}} -p {{ssh_port}} git@127.0.0.1 {{args}}
+
+# Run functl as a dev user, to see what a non-admin gets, e.g. `just functl-user help` or `just user=user2 functl-user help`.
+functl-user *args: _dev-user
+    ssh {{user_ssh_opts}} -p {{ssh_port}} git@127.0.0.1 functl {{args}}
 
 # Push every local branch and tag of this checkout to the dev server as repo NAME.
 push-self name="superfund":
