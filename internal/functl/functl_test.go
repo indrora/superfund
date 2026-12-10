@@ -29,6 +29,8 @@ type fixture struct {
 	f         *Functl
 	b         Backend
 	admin     githost.Identity
+	user      githost.Identity // a push key that is not an admin
+	as        githost.Identity // who run runs as; the admin unless a test says otherwise
 	reloads   int
 	reloadErr error
 }
@@ -57,17 +59,23 @@ func newFixture(t *testing.T) *fixture {
 	cfg.Repos.Mirror = []config.MirrorConfig{{Name: "upstream", Upstream: "https://example.com/x.git"}}
 
 	fx := &fixture{t: t, admin: githost.Identity{Key: adminKey, Admin: true, RemoteAddr: "192.0.2.1:5000"}}
+	userKey, _ := keys.ParseLine(keytest.New(t, "alice").Line)
+	fx.user = githost.Identity{Key: userKey, RemoteAddr: "192.0.2.2:5000"}
+	fx.as = fx.admin
+	bus := events.NewBus(evlog, logger)
 	fx.b = Backend{
 		Repos:   repos,
 		Keys:    kf,
 		Admins:  func() *keys.Set { return admins },
 		Events:  evlog,
-		Bus:     events.NewBus(evlog, logger),
+		Bus:     bus,
 		Store:   st,
 		Config:  func() *config.Config { return cfg },
 		Reload:  func() error { fx.reloads++; return fx.reloadErr },
 		Started: time.Now().Add(-time.Hour),
 		Log:     logger,
+		// The real push rules, as the app wires them.
+		CanPush: (&githost.Service{Repos: repos, Bus: bus, Log: logger}).CanPush,
 	}
 	fx.f = New(fx.b)
 	return fx
@@ -77,7 +85,7 @@ func newFixture(t *testing.T) *fixture {
 func (fx *fixture) run(args ...string) (string, string, int) {
 	fx.t.Helper()
 	var out, errb strings.Builder
-	code := fx.f.Run(context.Background(), fx.admin, args, &out, &errb)
+	code := fx.f.Run(context.Background(), fx.as, args, &out, &errb)
 	return out.String(), errb.String(), code
 }
 

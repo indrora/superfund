@@ -2,24 +2,58 @@
 #
 # The dev recipes run a throwaway instance out of ./dev (gitignored): its own
 # config.toml, a generated admin key and a data root. Nothing touches a real
-# install. Recipes use sh, so on Windows run them from Git Bash (or with
-# Git's sh.exe on PATH, which is how `just` finds a shell there).
+# install.
+#
+# Recipes use sh. On Windows that is the sh.exe that ships with Git for
+# Windows; it is found next to git.exe (see `git_root` below), so the recipes
+# work from PowerShell and cmd as well as from Git Bash. Needs just >= 1.44
+# (for the [script] attribute).
 
 set shell := ["sh", "-cu"]
 set windows-shell := ["sh", "-cu"]
+
+# Windows: a stock Git for Windows install puts only <git>/cmd on PATH, so
+# neither sh nor the Unix tools the recipes use (awk, seq, nohup, ...) can be
+# found outside Git Bash. Put Git's own bin directories in front of PATH; just
+# looks the shell up on this exported PATH, and the recipes inherit it.
+# require() fails with a clear message if git isn't installed at all.
+#
+# Two things follow from this and must be kept in mind when editing:
+#   * Backticks do NOT see exported variables, so they can't find sh on
+#     Windows. Don't use backticks here; use just's built-in functions.
+#   * `#!/usr/bin/env sh` shebang recipes need cygpath on just's own PATH on
+#     Windows. Use the [script("sh")] attribute instead of a shebang.
+git_root := if os_family() == "windows" { parent_directory(parent_directory(require("git"))) } else { "" }
+export PATH := if os_family() == "windows" { git_root / "bin" + ";" + git_root / "usr" / "bin" + ";" + env("PATH") } else { env("PATH") }
 
 exe := if os_family() == "windows" { ".exe" } else { "" }
 bin := "bin/superfund" + exe
 dev := "dev"
 # Ports: SUPERFUND_HTTP_PORT / SUPERFUND_SSH_PORT pick them when dev-init
 # writes dev/config.toml; after that the config file is the source of truth.
-cfg_http_port := `awk '/^\[/{s=$0} s=="[server.http]" && $1=="port"{print $3}' dev/config.toml 2>/dev/null || true`
-cfg_ssh_port := `awk '/^\[/{s=$0} s=="[server.ssh]" && $1=="port"{print $3}' dev/config.toml 2>/dev/null || true`
+# The file is read with just's own functions (no shell, see above): take the
+# first `port = N` line inside the [server.http] / [server.ssh] table. A
+# missing file or a missing key gives "", which falls back to the env/default.
+cfg_file := justfile_directory() / dev / "config.toml"
+cfg_text := if path_exists(cfg_file) == "true" { read(cfg_file) } else { "" }
+http_port_re := '(?s).*\[server\.http\][^\[]*?\n\s*port\s*=\s*(\d+).*'
+ssh_port_re := '(?s).*\[server\.ssh\][^\[]*?\n\s*port\s*=\s*(\d+).*'
+cfg_http_port := if cfg_text =~ http_port_re { replace_regex(cfg_text, http_port_re, "$1") } else { "" }
+cfg_ssh_port := if cfg_text =~ ssh_port_re { replace_regex(cfg_text, ssh_port_re, "$1") } else { "" }
 http_port := if cfg_http_port != "" { cfg_http_port } else { env_var_or_default("SUPERFUND_HTTP_PORT", "8080") }
 ssh_port := if cfg_ssh_port != "" { cfg_ssh_port } else { env_var_or_default("SUPERFUND_SSH_PORT", "2323") }
 log_level := env_var_or_default("SUPERFUND_LOG_LEVEL", "info")
 air_version := "v1.67.5"
-ssh_opts := "-i " + dev + "/admin_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=" + dev + "/known_hosts -o LogLevel=ERROR"
+# The dev users: push keys that are not admins. dev-init makes a key for each
+# (./dev/NAME_key) and lists it in the keyfile. Names must be plain words.
+dev_users := "user user2 user3"
+# Which dev user `just functl-user` and `just ssh-user` act as. Override it on
+# the command line: `just user=user2 functl-user help`.
+user := "user"
+# SSH as the dev admin (ssh_opts) or as a dev user (user_ssh_opts).
+ssh_common := "-o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=" + dev + "/known_hosts -o LogLevel=ERROR"
+ssh_opts := "-i " + dev + "/admin_key " + ssh_common
+user_ssh_opts := "-i " + dev + "/" + user + "_key " + ssh_common
 
 # List recipes.
 default:
@@ -59,8 +93,8 @@ tidy:
     go mod tidy
 
 # Cross-compile release binaries into dist/.
+[script("sh")]
 dist:
-    #!/usr/bin/env sh
     set -eu
     mkdir -p dist
     for target in linux/amd64 linux/arm64 darwin/arm64 freebsd/amd64 windows/amd64; do
@@ -77,15 +111,39 @@ clean:
 
 # --- dev instance ------------------------------------------------------------
 
-# Create ./dev with a config, an admin key and an empty keyfile (idempotent).
+# Create ./dev with a config, an admin key and a few non-admin push keys (idempotent).
+[script("sh")]
 dev-init:
-    #!/usr/bin/env sh
     set -eu
     mkdir -p {{dev}}
     if [ ! -f {{dev}}/admin_key ]; then
         ssh-keygen -q -t ed25519 -N "" -C superfund-dev-admin -f {{dev}}/admin_key
     fi
     touch {{dev}}/my_keys
+    # A few keys that may push but are not admins, for trying what a normal
+    # user sees (`just functl-user`, `just ssh-user`) and for telling users
+    # apart (.push-keys). They go in the keyfile, not in admin_keys. This also
+    # runs for a ./dev made before the keys existed; the server watches the
+    # keyfile, so no restart is needed.
+    for name in {{dev_users}}; do
+        # The name becomes a file name and a key comment: keep it a plain word.
+        case "$name" in
+            *[!A-Za-z0-9_-]*) echo "bad dev user name: $name" >&2; exit 1 ;;
+        esac
+        key="{{dev}}/${name}_key"
+        if [ ! -f "$key" ]; then
+            ssh-keygen -q -t ed25519 -N "" -C "superfund-dev-$name" -f "$key"
+        fi
+        # Match on the key itself (field 2), so a re-run never adds it twice.
+        pub="$(cut -d' ' -f2 "$key.pub")"
+        if [ -z "$pub" ]; then echo "$key.pub is empty or unreadable" >&2; exit 1; fi
+        if ! grep -qF -- "$pub" {{dev}}/my_keys; then
+            # Start on a fresh line even if the file doesn't end in a newline.
+            if [ -s {{dev}}/my_keys ] && [ -n "$(tail -c 1 {{dev}}/my_keys)" ]; then echo >> {{dev}}/my_keys; fi
+            cat "$key.pub" >> {{dev}}/my_keys
+            echo "added the dev user key $name to {{dev}}/my_keys"
+        fi
+    done
     if [ ! -f {{dev}}/config.toml ]; then
         cat > {{dev}}/config.toml <<EOF
     [server]
@@ -125,15 +183,15 @@ run: build dev-init
 
 # Run the dev server and rebuild/restart it whenever Go code, templates or
 # static files change (air; uses `air` from PATH or runs a pinned version).
+[script("sh")]
 watch: dev-init
-    #!/usr/bin/env sh
     set -eu
     if command -v air >/dev/null 2>&1; then air=air; else air="go run github.com/air-verse/air@{{air_version}}"; fi
     exec $air -c .air.toml         --build.cmd "go build -o bin/air/superfund{{exe}} ./cmd/superfund"         --build.bin "bin/air/superfund{{exe}}"         --build.args_bin "-config,{{dev}}/config.toml,-log-level,{{log_level}}"
 
 # Build and start the dev server in the background.
+[script("sh")]
 start: build dev-init
-    #!/usr/bin/env sh
     set -eu
     if [ -f {{dev}}/superfund.pid ] && kill -0 "$(cat {{dev}}/superfund.pid)" 2>/dev/null; then
         echo "already running (pid $(cat {{dev}}/superfund.pid))"; exit 0
@@ -153,8 +211,8 @@ start: build dev-init
     echo "superfund didn't answer on :{{http_port}} yet; see {{dev}}/server.log"
 
 # Stop the background dev server.
+[script("sh")]
 stop:
-    #!/usr/bin/env sh
     set -u
     pidfile={{dev}}/superfund.pid
     if [ ! -f "$pidfile" ]; then echo "not running"; exit 0; fi
@@ -174,8 +232,8 @@ stop:
 restart: stop start
 
 # Is the dev server running?
+[script("sh")]
 status:
-    #!/usr/bin/env sh
     if [ -f {{dev}}/superfund.pid ] && kill -0 "$(cat {{dev}}/superfund.pid)" 2>/dev/null; then
         echo "running (pid $(cat {{dev}}/superfund.pid)) http://127.0.0.1:{{http_port}}/"
     else
@@ -194,6 +252,24 @@ ssh *args:
 functl *args:
     ssh {{ssh_opts}} -p {{ssh_port}} git@127.0.0.1 functl {{args}}
 
+# Fail early, with the choices, if `user` is not one of the dev users.
+[private]
+[script("sh")]
+_dev-user:
+    set -eu
+    if [ ! -f {{dev}}/{{user}}_key ]; then
+        echo "no key for dev user '{{user}}' (have: {{dev_users}}); run 'just dev-init'" >&2
+        exit 1
+    fi
+
+# Run a command over SSH as a dev user (a push key, not an admin).
+ssh-user *args: _dev-user
+    ssh {{user_ssh_opts}} -p {{ssh_port}} git@127.0.0.1 {{args}}
+
+# Run functl as a dev user, to see what a non-admin gets, e.g. `just functl-user help` or `just user=user2 functl-user help`.
+functl-user *args: _dev-user
+    ssh {{user_ssh_opts}} -p {{ssh_port}} git@127.0.0.1 functl {{args}}
+
 # Push every local branch and tag of this checkout to the dev server as repo NAME.
 push-self name="superfund":
     GIT_SSH_COMMAND="ssh {{ssh_opts}}" git push ssh://git@127.0.0.1:{{ssh_port}}/repo/{{name}}.git '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
@@ -203,8 +279,8 @@ push-main name="superfund":
     GIT_SSH_COMMAND="ssh {{ssh_opts}}" git push ssh://git@127.0.0.1:{{ssh_port}}/repo/{{name}}.git HEAD:refs/heads/main
 
 # Open the dev web UI in a browser.
+[script("sh")]
 open:
-    #!/usr/bin/env sh
     url=http://127.0.0.1:{{http_port}}/
     case "$(uname -s)" in
         Darwin) open "$url" ;;

@@ -68,16 +68,19 @@ func keyDel(c *call) error {
 	return nil
 }
 
-// keyCommand is `functl key ...`.
+// keyCommand is `functl key ...`: admins only, so nil for anyone else.
 func (t *tree) keyCommand() *cobra.Command {
-	add := t.leaf("add <authorized_keys line>", "allow a key to push", cobra.MinimumNArgs(1), keyAdd)
+	if !t.id.Admin {
+		return nil
+	}
+	add := t.adminLeaf("add <authorized_keys line>", "allow a key to push", cobra.MinimumNArgs(1), keyAdd)
 	// A key line is free text that arrives split into words. Stop looking
 	// for flags at its first word, so a comment such as "-laptop" at the end
 	// of the line is kept as part of the key and not read as a flag.
 	add.Flags().SetInterspersed(false)
 	return group("key", "manage the keys that may push",
-		t.leaf("list", "list admin and push keys", cobra.NoArgs, keyList),
+		t.adminLeaf("list", "list admin and push keys", cobra.NoArgs, keyList),
 		add,
-		t.leaf("del <SHA256:fingerprint>", "remove a key from the keyfile", cobra.ExactArgs(1), keyDel),
+		t.adminLeaf("del <SHA256:fingerprint>", "remove a key from the keyfile", cobra.ExactArgs(1), keyDel),
 	)
 }

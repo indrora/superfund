@@ -83,7 +83,12 @@ func mirrorSync(c *call, wait bool) error {
 		} else {
 			c.printf("%s is already syncing", name)
 		}
-		c.printf("; see `functl mirror list` or `functl log %s`, or use --wait\n", name)
+		if c.id.Admin {
+			c.printf("; see `functl mirror list` or `functl log %s`, or use --wait\n", name)
+		} else {
+			// The list and the log are the admins'.
+			c.printf("; use --wait to stay for the result\n")
+		}
 		return nil
 	}
 	c.printf("syncing %s...\n", name)
@@ -296,10 +301,21 @@ func mirrorStatus(b *Backend) string {
 	return out
 }
 
-// mirrorCommand is `functl mirror ...`.
+// mirrorCommand is `functl mirror ...`. Anyone may start a sync (it only
+// fetches what the upstream already has, sooner than the schedule would);
+// which mirrors there are, and listing them with their upstreams, is the
+// admins'.
 func (t *tree) mirrorCommand() *cobra.Command {
+	var wait bool
+	sync := t.leaf("sync <name>", "start syncing a mirror now", cobra.ExactArgs(1),
+		func(c *call) error { return mirrorSync(c, wait) })
+	sync.Flags().BoolVar(&wait, "wait", false, "wait for the sync to finish and show what changed")
+	if !t.id.Admin {
+		return group("mirror", "sync mirrors of upstream repositories", sync)
+	}
+
 	var add mirrorAddFlags
-	addCmd := t.leaf("add <name> <upstream>", "mirror an upstream (edits config.toml)", cobra.ExactArgs(2),
+	addCmd := t.adminLeaf("add <name> <upstream>", "mirror an upstream (edits config.toml)", cobra.ExactArgs(2),
 		func(c *call) error { return mirrorAdd(c, add) })
 	flags := addCmd.Flags()
 	flags.StringVar(&add.cadence, "cadence", "", "how often to sync, such as 6h (default repos.mirror_cadence)")
@@ -310,16 +326,11 @@ func (t *tree) mirrorCommand() *cobra.Command {
 	flags.StringVar(&add.sshKey, "ssh-key", "", "SSH private key for the upstream")
 	flags.StringVar(&add.knownHosts, "ssh-known-hosts", "", "known_hosts file pinning the upstream's host key")
 
-	var wait bool
-	sync := t.leaf("sync <name>", "start syncing a mirror now", cobra.ExactArgs(1),
-		func(c *call) error { return mirrorSync(c, wait) })
-	sync.Flags().BoolVar(&wait, "wait", false, "wait for the sync to finish and show what changed")
-
 	return group("mirror", "manage mirrors of upstream repositories",
-		t.leaf("list", "list mirrors with their last and next sync", cobra.NoArgs, mirrorList),
+		t.adminLeaf("list", "list mirrors with their last and next sync", cobra.NoArgs, mirrorList),
 		addCmd,
 		sync,
-		t.leaf("del <name>", "stop mirroring; the repository stays, read-only", cobra.ExactArgs(1), mirrorDel),
-		t.leaf("convert <name>", "make a mirror an ordinary, pushable repository", cobra.ExactArgs(1), mirrorConvert),
+		t.adminLeaf("del <name>", "stop mirroring; the repository stays, read-only", cobra.ExactArgs(1), mirrorDel),
+		t.adminLeaf("convert <name>", "make a mirror an ordinary, pushable repository", cobra.ExactArgs(1), mirrorConvert),
 	)
 }

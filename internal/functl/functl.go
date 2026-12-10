@@ -1,11 +1,25 @@
-// Package functl is Superfund's admin command line, run over SSH as
-// `ssh git@host functl ...` (DESIGN.md §15). Only admin keys reach it; sshd
-// checks that before calling Run.
+// Package functl is Superfund's command line, run over SSH as
+// `ssh git@host functl ...` (DESIGN.md §15). Every authorized key reaches
+// it, but not every key gets the same commands:
+//
+//   - Admins get everything.
+//   - Everyone else gets the everyday repository commands (create, describe,
+//     rename, set-head, delete, ...), `mirror sync` and `cache flush <repo>`.
+//
+// The command tree is built for the caller (see tree): a command or flag the
+// caller may not use is never added to it. To Cobra it does not exist, so it
+// is absent from the help and using it is the same "unknown command" or
+// "unknown flag" usage error as a misspelt one. Build admin commands with
+// adminLeaf and admin flags inside `if t.id.Admin`.
+//
+// On top of that, someone who is not an admin may only change a repository
+// they may push to (call.mayChange): a lock or a .push-keys file protects a
+// repository's settings as well as its refs.
 //
 // Output is plain text meant for people; exit status is 0 on success, 1 on
 // failure and 2 on a usage error. Commands and flags are parsed by Cobra;
-// each file builds the commands it implements (see tree). Every command that changes something
-// records an event attributed to the admin who ran it.
+// each file builds the commands it implements (see tree). Every command that
+// changes something records an event attributed to whoever ran it.
 package functl
 
 import (
@@ -51,6 +65,11 @@ type Backend struct {
 	// Archives is the archive cache; `cache flush` empties it before it
 	// reports. May be nil: the flush event still drops archives, later.
 	Archives ArchiveCache
+	// CanPush reports whether id may push to an existing repository (nil) or
+	// why not; githost.Service.CanPush. Someone who is not an admin may only
+	// change a repository they may push to. nil refuses them all (fail
+	// closed); admins are never asked.
+	CanPush func(meta repo.Meta, id githost.Identity) error
 }
 
 // ArchiveCache is the part of the archive cache functl flushes.
@@ -59,7 +78,7 @@ type ArchiveCache interface {
 	DropRepo(repo string) error
 }
 
-// Functl runs admin commands.
+// Functl runs functl commands.
 type Functl struct {
 	b Backend
 }
@@ -105,17 +124,32 @@ func New(b Backend) *Functl {
 // keep what they parsed (flag values, arguments, the context), so a tree
 // shared between two SSH sessions running functl at once would be a data
 // race, and a flag given in one invocation would still be set in the next.
+//
+// It is also built for one caller: what id may not run is left out (see
+// adminLeaf), so the tree of someone who is not an admin is a smaller one.
 type tree struct {
 	id githost.Identity
 	b  *Backend
 }
 
+// errAdminOnly is what an admin command answers if it is ever reached by
+// someone who is not an admin. That can't happen through the tree, which
+// doesn't hold the command for them; it is the second lock on the door.
+var errAdminOnly = errors.New("permission denied")
+
 // root returns the whole `functl` command for an invocation by id.
 func (f *Functl) root(id githost.Identity) *cobra.Command {
 	t := &tree{id: id, b: &f.b}
-	root := group("functl", "Superfund's admin command line",
-		t.keyCommand(), t.repoCommand(), t.mirrorCommand(), t.trashCommand(), t.reindexCommand())
-	root.AddCommand(t.opsCommands()...)
+	// Builders return nil for a command id doesn't have; group skips those.
+	// `repo` has commands for everyone, so the root is never empty.
+	children := []*cobra.Command{t.keyCommand(), t.repoCommand(), t.mirrorCommand(), t.trashCommand(), t.reindexCommand()}
+	children = append(children, t.opsCommands()...)
+	root := group("functl", "Superfund's command line", children...)
+	if root == nil {
+		// Not reachable (see above), but Run must have a command to execute.
+		root = &cobra.Command{Use: "functl", Short: "Superfund's command line",
+			Args: positional(cobra.NoArgs), RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
+	}
 	// Run reports errors itself, in functl's own format and with its exit
 	// codes, so Cobra must print neither the error nor the usage text.
 	root.SilenceErrors = true
@@ -132,6 +166,10 @@ func (f *Functl) root(id githost.Identity) *cobra.Command {
 // by itself it prints its help; followed by a word that is no subcommand it
 // is a usage error. (Without Args and RunE, Cobra would print the help and
 // report success for `functl repo frobnicate`.)
+//
+// A nil child is a command the caller doesn't have (adminLeaf) and is
+// skipped. A group left with no children doesn't exist for the caller
+// either: group returns nil, which the group above it skips in turn.
 func group(use, short string, children ...*cobra.Command) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   use,
@@ -139,8 +177,31 @@ func group(use, short string, children ...*cobra.Command) *cobra.Command {
 		Args:  positional(cobra.NoArgs),
 		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	cmd.AddCommand(children...)
+	for _, child := range children {
+		if child != nil {
+			cmd.AddCommand(child)
+		}
+	}
+	if !cmd.HasSubCommands() {
+		return nil
+	}
 	return cmd
+}
+
+// adminLeaf is leaf for a command only admins have. For anyone else it
+// returns nil, so the command is never added to their tree: it isn't in the
+// help, and running it is an "unknown command" usage error like any other
+// word that is no command.
+func (t *tree) adminLeaf(use, short string, args cobra.PositionalArgs, run func(c *call) error) *cobra.Command {
+	if !t.id.Admin {
+		return nil
+	}
+	return t.leaf(use, short, args, func(c *call) error {
+		if !c.id.Admin {
+			return errAdminOnly
+		}
+		return run(c)
+	})
 }
 
 // leaf returns a command that does something: use is its name and the
@@ -282,7 +343,7 @@ func (c *call) update(name, typ, field string, data func(before, after string) a
 	return nil
 }
 
-// publish records an event attributed to the admin running functl. A failure
+// publish records an event attributed to whoever is running functl. A failure
 // to record is reported but doesn't undo the change that already happened.
 func (c *call) publish(typ, repoName string, data any) {
 	ev, err := events.New(typ, repoName, c.id.Actor(), data)
@@ -303,6 +364,24 @@ func inUse(what string, err error) error {
 		return fmt.Errorf("%s is in use (a clone, fetch or index build is reading it); try again", what)
 	}
 	return err
+}
+
+// mayChange says whether the caller may change the settings of, rename or
+// delete the existing repository m. Admins may, always. Anyone else may if
+// they may push to it: not if it is locked, a mirror, or has a .push-keys
+// file that doesn't list their key.
+func (c *call) mayChange(m repo.Meta) error {
+	if c.id.Admin {
+		return nil
+	}
+	if c.b.CanPush == nil {
+		// Fail closed: without the push rules nobody can tell.
+		return fmt.Errorf("you may not change %s: only admins can", m.Name)
+	}
+	if err := c.b.CanPush(m, c.id); err != nil {
+		return fmt.Errorf("you may not change %s: %w", m.Name, err)
+	}
+	return nil
 }
 
 // repoName normalizes a repo name argument.
