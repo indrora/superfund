@@ -37,7 +37,8 @@ type Options struct {
 	Admins func() *keys.Set
 	Config func() *config.Config
 	Log    *log.Logger
-	// Functl handles `functl ...` for admins. nil means not available yet.
+	// Functl handles `functl ...` for every authorized key; it decides from
+	// the identity which commands exist. nil means not available yet.
 	Functl func(ctx context.Context, id githost.Identity, args []string, stdout, stderr io.Writer) int
 }
 
@@ -219,10 +220,10 @@ func (s *Server) dispatch(sess ssh.Session, id githost.Identity, raw string) int
 		return 1
 
 	case "functl":
-		if !id.Admin {
-			fmt.Fprintln(stderr, "ERROR: permission denied: functl is for admins")
-			return 1
-		}
+		// Anyone whose key is authorized may run functl. What they may do
+		// with it is functl's business: it builds its command tree from id,
+		// and someone who is not an admin gets a tree without the admin
+		// commands.
 		if s.opts.Functl == nil {
 			fmt.Fprintln(stderr, "ERROR: functl is not available yet")
 			return 1
@@ -249,7 +250,7 @@ func (s *Server) help(w io.Writer, id githost.Identity, pty bool) {
 	fmt.Fprintf(&b, "%s\n\n", cfg.Server.Name)
 	fmt.Fprintf(&b, "Hi %s (%s).\n", id.Key.Name(), id.Key.Fingerprint)
 	if id.Admin {
-		b.WriteString("You are an admin: you can push anywhere except mirrors, and run functl.\n")
+		b.WriteString("You are an admin: you can push anywhere except mirrors, and run every functl command.\n")
 	} else {
 		b.WriteString("You can push to any repository that doesn't restrict pushes with .push-keys.\n")
 		b.WriteString("Pushing to a repository that doesn't exist creates it.\n")
@@ -257,9 +258,9 @@ func (s *Server) help(w io.Writer, id githost.Identity, pty bool) {
 	fmt.Fprintf(&b, "\n  git remote add superfund %s/repo/NAME.git\n", url)
 	b.WriteString("  git push superfund main\n")
 	fmt.Fprintf(&b, "  git clone %s/repo/NAME.git\n", url)
-	if id.Admin {
-		b.WriteString("\n  ssh ... functl help\n")
-	}
+	// functl help lists what this key may do: everything for an admin, the
+	// everyday repository commands for anyone else.
+	b.WriteString("\n  ssh ... functl help\n")
 	b.WriteString("\nInteractive shells are not supported.\n")
 	out := b.String()
 	if pty {

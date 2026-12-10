@@ -71,8 +71,8 @@ func searchStatus(b *Backend) string {
 	return fmt.Sprintf("%d waiting (debounce), %d queued, %d indexing", p, q, r)
 }
 
-// reindexCommand is `functl reindex [repo]`.
+// reindexCommand is `functl reindex [repo]`: admins only.
 func (t *tree) reindexCommand() *cobra.Command {
-	return t.leaf("reindex [repo]", "rebuild the search index (all repositories if none given)",
+	return t.adminLeaf("reindex [repo]", "rebuild the search index (all repositories if none given)",
 		cobra.MaximumNArgs(1), reindex)
 }

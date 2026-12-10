@@ -12,6 +12,9 @@ import (
 )
 
 func repoList(c *call, all bool) error {
+	if all && !c.id.Admin {
+		return errAdminOnly // the trash is the admins'; the flag isn't offered either
+	}
 	metas, err := c.b.Repos.List()
 	if err != nil {
 		return err
@@ -91,7 +94,10 @@ func repoShow(c *call) error {
 	field("branches / tags", fmt.Sprintf("%d / %d", branches, tags))
 	field("ref generation", fmt.Sprint(gen))
 	field("hooks", hookSummary(m.Hooks, cfg))
-	field("path", c.b.Repos.Path(m.Name))
+	if c.id.Admin {
+		// Where things are on the server's disk is for those who run it.
+		field("path", c.b.Repos.Path(m.Name))
+	}
 	return tw.Flush()
 }
 
@@ -120,6 +126,9 @@ func hookSummary(h repo.HookOverrides, def config.HooksConfig) string {
 
 func repoCreate(c *call, description string, unlisted bool) error {
 	pos := c.args
+	if unlisted && !c.id.Admin {
+		return errAdminOnly // hiding is the admins'; the flag isn't offered either
+	}
 	name, err := repoName(pos[0])
 	if err != nil {
 		return err
@@ -148,6 +157,9 @@ func repoRename(c *call) error {
 	if m.Mirror {
 		return fmt.Errorf("%s is a mirror; mirrors are named in config.toml", m.Name)
 	}
+	if err := c.mayChange(m); err != nil {
+		return err
+	}
 	newName, err := repoName(pos[0])
 	if err != nil {
 		return err
@@ -172,6 +184,9 @@ func repoDescribe(c *call) error {
 	// repoCommand, which turns interspersed flags off for this command).
 	m, err := c.liveRepo(c.args[0])
 	if err != nil {
+		return err
+	}
+	if err := c.mayChange(m); err != nil {
 		return err
 	}
 	// repo.Manager refuses multi-line, control-character and overlong text.
@@ -204,6 +219,9 @@ func repoSetHead(c *call) error {
 	if err != nil {
 		return err
 	}
+	if err := c.mayChange(m); err != nil {
+		return err
+	}
 	branch := plumbing.NewBranchReferenceName(strings.TrimPrefix(pos[0], "refs/heads/"))
 	gr, err := c.b.Repos.Open(m.Name)
 	if err != nil {
@@ -231,6 +249,9 @@ func repoSetHead(c *call) error {
 func repoSet(c *call) error {
 	m, pos, err := c.repoArgs()
 	if err != nil {
+		return err
+	}
+	if err := c.mayChange(m); err != nil {
 		return err
 	}
 	switch pos[0] {
@@ -267,6 +288,11 @@ func repoHooks(c *call, opts hookFlags) error {
 	if opts.enabled == "" && opts.timeout == "" && opts.maxOutput == "" && !opts.reset {
 		c.printf("%s: %s\n", m.Name, hookSummary(m.Hooks, def))
 		return nil
+	}
+
+	// Showing the settings is for everyone; changing them is not.
+	if err := c.mayChange(m); err != nil {
+		return err
 	}
 
 	var next repo.HookOverrides
@@ -334,29 +360,43 @@ func repoDelete(c *call) error {
 	if err := c.notMirrorName(m.Name); err != nil {
 		return err
 	}
+	if err := c.mayChange(m); err != nil {
+		return err
+	}
 	e, err := c.b.Repos.Delete(m.Name, c.id.Key.Name())
 	if err != nil {
 		return inUse(m.Name, err)
 	}
 	c.publish(events.TypeRepoDelete, m.Name, events.ChangeData{Note: "trash " + e.ID})
-	c.printf("moved %s to the trash as %s (purged after %s; `functl trash restore %s` to undo)\n",
-		m.Name, e.ID, c.b.Config().Repos.TrashRetention, e.ID)
+	undo := fmt.Sprintf("`functl trash restore %s` to undo", e.ID)
+	if !c.id.Admin {
+		// The trash commands are the admins'.
+		undo = fmt.Sprintf("an admin can bring it back with `functl trash restore %s`", e.ID)
+	}
+	c.printf("moved %s to the trash as %s (purged after %s; %s)\n",
+		m.Name, e.ID, c.b.Config().Repos.TrashRetention, undo)
 	return nil
 }
 
-// repoCommand is `functl repo ...`.
+// repoCommand is `functl repo ...`. Hiding (visibility, create --unlisted),
+// locking and the trash (list --all) are the admins'; the rest is for
+// everyone, on the repositories they may push to (call.mayChange).
 func (t *tree) repoCommand() *cobra.Command {
 	var all bool
 	list := t.leaf("list", "list repositories", cobra.NoArgs,
 		func(c *call) error { return repoList(c, all) })
-	list.Flags().BoolVar(&all, "all", false, "also list the trash")
+	if t.id.Admin {
+		list.Flags().BoolVar(&all, "all", false, "also list the trash")
+	}
 
 	var description string
 	var unlisted bool
 	create := t.leaf("create <name>", "create an empty repository", cobra.ExactArgs(1),
 		func(c *call) error { return repoCreate(c, description, unlisted) })
 	create.Flags().StringVar(&description, "description", "", "the repository's description")
-	create.Flags().BoolVar(&unlisted, "unlisted", false, "hide it from listings")
+	if t.id.Admin {
+		create.Flags().BoolVar(&unlisted, "unlisted", false, "hide it from listings")
+	}
 
 	describe := t.leaf("describe <name> [text...]", "set the description (no text clears it)",
 		cobra.MinimumNArgs(1), repoDescribe)
@@ -379,12 +419,12 @@ func (t *tree) repoCommand() *cobra.Command {
 		create,
 		t.leaf("rename <old> <new>", "rename a repository (its event log moves too)", cobra.ExactArgs(2), repoRename),
 		describe,
-		t.leaf("visibility <name> public|unlisted", "list or hide a repository", cobra.ExactArgs(2), repoVisibility),
+		t.adminLeaf("visibility <name> public|unlisted", "list or hide a repository", cobra.ExactArgs(2), repoVisibility),
 		t.leaf("set-head <name> <branch>", "change the default branch", cobra.ExactArgs(2), repoSetHead),
 		t.leaf("set <name> global-log on|off|default", "show or hide its events in the global log", cobra.ExactArgs(3), repoSet),
 		hooksCmd,
-		t.leaf("lock <name>", "refuse pushes from non-admins", cobra.ExactArgs(1), repoLock),
-		t.leaf("unlock <name>", "allow pushes again", cobra.ExactArgs(1), repoUnlock),
+		t.adminLeaf("lock <name>", "refuse pushes from non-admins", cobra.ExactArgs(1), repoLock),
+		t.adminLeaf("unlock <name>", "allow pushes again", cobra.ExactArgs(1), repoUnlock),
 		t.leaf("delete <name>", "move a repository to the trash", cobra.ExactArgs(1), repoDelete),
 	)
 }

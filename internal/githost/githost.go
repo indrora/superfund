@@ -390,6 +390,15 @@ func (s *Service) publish(typ, name string, id Identity, data any) {
 	}
 }
 
+// CanPush reports whether id may push to the existing repo meta: nil if so,
+// else an error wrapping ErrDenied that says why not. functl uses it to
+// decide whether someone who is not an admin may change a repository: the
+// rule is the same as for a push, so a lock or a .push-keys file protects a
+// repository's settings as well as its refs.
+func (s *Service) CanPush(meta repo.Meta, id Identity) error {
+	return s.authorizeRepo(meta, id, nil)
+}
+
 // authorizeRepo applies the repo-level rules of §8 to an existing repo.
 func (s *Service) authorizeRepo(meta repo.Meta, id Identity, stderr io.Writer) error {
 	if meta.Mirror {

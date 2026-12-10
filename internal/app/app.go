@@ -172,6 +172,8 @@ func New(cfg *config.Config, logger *log.Logger) (a *App, err error) {
 		Search:  a.Search,
 		Mirrors: a.Mirrors,
 		Hooks:   a.Hooks,
+		// Non-admins change a repository with functl only if they may push to it.
+		CanPush: a.Git.CanPush,
 		// functl flushes archives itself, so it reports only once they are gone.
 		Archives: a.archives,
 	})

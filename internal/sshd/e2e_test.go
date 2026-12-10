@@ -425,7 +425,9 @@ func TestSessions(t *testing.T) {
 		code int
 		want string
 	}{
-		{e.alice, "functl key list", 1, "functl is for admins"},
+		// sshd lets every authorized key through to functl, which decides
+		// what the key may run (this test server has no functl).
+		{e.alice, "functl key list", 1, "not available yet"},
 		{e.admin, "functl key list", 1, "not available yet"},
 		{e.alice, "bash", 127, "unknown command"},
 		{e.alice, "git-upload-pack x; rm -rf /", 1, "shell syntax"},

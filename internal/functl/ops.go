@@ -302,6 +302,10 @@ func configReload(c *call) error {
 
 func cacheFlush(c *call) error {
 	pos := c.args
+	if len(pos) == 0 && !c.id.Admin {
+		// Flushing everything is the admins'; the tree asks others for a repo.
+		return errAdminOnly
+	}
 	if len(pos) == 1 {
 		m, err := c.liveRepo(pos[0])
 		if err != nil {
@@ -342,25 +346,40 @@ func (c *call) flushArchives(drop func(ArchiveCache) error) string {
 
 // --- commands -------------------------------------------------------------
 
-// trashCommand is `functl trash ...`.
+// trashCommand is `functl trash ...`: admins only, so nil for anyone else.
 func (t *tree) trashCommand() *cobra.Command {
 	var expired bool
-	purge := t.leaf("purge [id]", "delete permanently: one trash id, or everything --expired",
+	purge := t.adminLeaf("purge [id]", "delete permanently: one trash id, or everything --expired",
 		cobra.MaximumNArgs(1), func(c *call) error { return trashPurge(c, expired) })
-	purge.Flags().BoolVar(&expired, "expired", false, "purge everything past trash_retention")
+	if purge != nil {
+		purge.Flags().BoolVar(&expired, "expired", false, "purge everything past trash_retention")
+	}
 
 	return group("trash", "list, restore and purge deleted repositories",
-		t.leaf("list", "list deleted repositories", cobra.NoArgs, trashList),
-		t.leaf("restore <id> [newname]", "bring a deleted repository back", cobra.RangeArgs(1, 2), trashRestore),
+		t.adminLeaf("list", "list deleted repositories", cobra.NoArgs, trashList),
+		t.adminLeaf("restore <id> [newname]", "bring a deleted repository back", cobra.RangeArgs(1, 2), trashRestore),
 		purge,
 	)
 }
 
 // opsCommands are the commands about the server itself: log, status,
-// config and cache.
+// config and cache. They are the admins', except that anyone may flush the
+// cache of one repository. An entry is nil if the caller doesn't have it.
 func (t *tree) opsCommands() []*cobra.Command {
+	// Dropping one repository's cache is harmless (it is rebuilt) and is how
+	// a stale page is refreshed, so everyone has it. Dropping all of it at
+	// once is the admins': for others the repo argument is not optional.
+	flush := t.leaf("flush <repo>", "drop a repository's cached data (safe; it is rebuilt)", cobra.ExactArgs(1), cacheFlush)
+	if t.id.Admin {
+		flush = t.leaf("flush [repo]", "drop cached data (safe; it is rebuilt)", cobra.MaximumNArgs(1), cacheFlush)
+	}
+	cache := group("cache", "manage cached data", flush)
+	if !t.id.Admin {
+		return []*cobra.Command{cache}
+	}
+
 	var opts logFlags
-	logCommand := t.leaf("log [repo]", "show the event log, newest first", cobra.MaximumNArgs(1),
+	logCommand := t.adminLeaf("log [repo]", "show the event log, newest first", cobra.MaximumNArgs(1),
 		func(c *call) error { return logCmd(c, opts) })
 	flags := logCommand.Flags()
 	flags.StringVar(&opts.since, "since", "", "only events newer than this (e.g. 24h, 7d)")
@@ -373,10 +392,9 @@ func (t *tree) opsCommands() []*cobra.Command {
 
 	return []*cobra.Command{
 		logCommand,
-		t.leaf("status", "show server status", cobra.NoArgs, status),
+		t.adminLeaf("status", "show server status", cobra.NoArgs, status),
 		group("config", "manage the running configuration",
-			t.leaf("reload", "reload config.toml and the keyfile", cobra.NoArgs, configReload)),
-		group("cache", "manage cached data",
-			t.leaf("flush [repo]", "drop cached data (safe; it is rebuilt)", cobra.MaximumNArgs(1), cacheFlush)),
+			t.adminLeaf("reload", "reload config.toml and the keyfile", cobra.NoArgs, configReload)),
+		cache,
 	}
 }
