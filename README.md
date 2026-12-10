@@ -128,30 +128,42 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
 ## functl
 
-The tool `functl` is available to those who are on the admin ssh key list.
+Everyone with a key can run `functl`; what it offers depends on the key. Anyone who can push has the everyday commands:
+
+```
+functl repo list                        # list repositories
+functl repo show REPO                   # one repository's settings
+functl repo create REPO [--description TEXT]
+functl repo rename OLD NEW              # its event log moves too
+functl repo describe REPO TEXT...       # no text clears it
+functl repo set-head REPO BRANCH        # change the default branch
+functl repo set REPO global-log on|off|default
+functl repo hooks REPO [--enabled on|off|default] [--timeout 5m] [--max-output 4MiB] [--reset]
+functl repo delete REPO                 # move to the trash
+functl mirror sync NAME [--wait]        # start a sync now; --wait shows what changed
+functl cache flush REPO                 # drop a repository's cached data; it is rebuilt
+functl help [COMMAND]
+```
+
+They can change, rename or delete only a repository they could push to: not a locked one, not a mirror, and not one whose `.push-keys` leaves their key out.
+
+Those on the admin ssh key list have all of the above on every repository, and the rest. To anyone else the commands and flags below don't exist: they are not in `functl help`, and running one is an "unknown command" (or "unknown flag") error.
 
 ```
 functl key add ssh-ed25519....          # allow a key to push
 functl key list                         # list admin and push keys
 functl key del FINGERPRINT              # remove a key by fingerprint
 
-functl repo list [--all]                # list repositories (and the trash)
-functl repo show REPO                   # one repository's settings
-functl repo create REPO [--description TEXT] [--unlisted]
-functl repo rename OLD NEW              # its event log moves too
-functl repo describe REPO TEXT...       # no text clears it
+functl repo list --all                  # also list the trash
+functl repo show REPO                   # also shows its path on the server
+functl repo create REPO --unlisted      # create it hidden from listings
 functl repo visibility REPO public|unlisted
-functl repo set-head REPO BRANCH        # change the default branch
-functl repo set REPO global-log on|off|default
-functl repo hooks REPO [--enabled on|off|default] [--timeout 5m] [--max-output 4MiB] [--reset]
-functl repo lock REPO                   # no pushes, except by admins
+functl repo lock REPO                   # no pushes or functl changes, except by admins
 functl repo unlock REPO
-functl repo delete REPO                 # move to the trash
 
 functl mirror list                      # sync status, last and next sync of each mirror
 functl mirror add NAME UPSTREAM [--cadence 6h] [--timestamp] [--timestamp-branch main,dev]
                   [--token-env VAR | --token-file F | --ssh-key K --ssh-known-hosts H]
-functl mirror sync NAME [--wait]        # start a sync now; --wait shows what changed
 functl mirror del NAME                  # stop mirroring; the repo stays, read-only
 functl mirror convert NAME              # make a mirror an ordinary, pushable repo
 
@@ -163,8 +175,7 @@ functl log [REPO] [--since 24h] [--type push] [-n 50] [--before ID] [-v]
 functl status
 functl config reload                    # reload config.toml and the keyfile
 functl reindex [REPO]                   # rebuild the search index
-functl cache flush [REPO]               # drop cached data; it is rebuilt
-functl help [COMMAND]                   # everything else
+functl cache flush                      # drop all cached data; it is rebuilt
 ```
 
 `mirror add` and `mirror del` edit `config.toml` for you (keeping a `.bak`) and reload.

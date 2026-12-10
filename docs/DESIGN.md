@@ -20,7 +20,7 @@ implementation choices that can be revisited without changing the shape of the s
 - Read-only mirrors of upstream repos on a cadence, with history preservation.
 - In-repo post-push hooks, run asynchronously in a throwaway checkout.
 - Event log / accounting, per-repo and global, visible on the web.
-- `functl` admin CLI over SSH.
+- `functl` CLI over SSH: everything for admins, the everyday repository commands for other keys.
 - Single static Go binary. Runs on Linux, *BSD, macOS and Windows.
 
 **Non-goals (v1)**
@@ -131,7 +131,7 @@ internal/store/           Badger wrapper: keyspace helpers, events, cache, TTL, 
 internal/repo/            repo manager: name validation, create/open, meta, trash, HEAD
 internal/gitproto/        go-git server glue: SSH + smart-HTTP framing, authz hook, report-status
 internal/sshd/            wish server, command dispatch, help text
-internal/functl/          admin command tree (writes to the SSH session)
+internal/functl/          command tree, built per caller (writes to the SSH session)
 internal/events/          event types + bus
 internal/hooks/           runner; sandbox_unix.go / sandbox_windows.go
 internal/mirror/          scheduler, fetch-to-staging, preservation, timestamp refs
@@ -357,7 +357,7 @@ rejected, and so are any metacharacters other than quoting.
 | `git-upload-pack '<path>'` / `git upload-pack …` | fetch/clone (§7.1) |
 | `git-receive-pack '<path>'` / `git receive-pack …` | push (§7.2) |
 | `git-upload-archive …` | rejected (use HTTP snapshots) |
-| `functl …` | admin CLI (§12). Admins only; others get `permission denied` and exit 1 |
+| `functl …` | CLI (§15). Any authorized key; the commands offered depend on whether it is an admin key |
 | *(no command / pty)* | help text: banner, your fingerprint and name, whether you're an admin, clone URL format, push example. Exit 0 |
 | anything else | `unknown command`, exit 127 |
 
@@ -956,11 +956,27 @@ badges:
 
 ## 15. `functl`
 
-Admin-only. Output is plain text to the SSH session. The exit code is 0 on success, 1 on
-failure and 2 on a usage error. Every mutating command writes an event attributed to the
-admin who ran it, including their remote address. Flags may appear anywhere among the
+Open to every authorized key, with two tiers (below). Output is plain text to the SSH
+session. The exit code is 0 on success, 1 on failure and 2 on a usage error. Every mutating
+command writes an event attributed to whoever ran it, including their remote address. Flags may appear anywhere among the
 arguments. Arguments are split by sshd's strict word parser (§6.2), so text containing
 quotes or shell metacharacters must be quoted.
+
+**Who gets what.** The command tree is built for the caller. A command or flag the caller
+may not use is never added to it, so it is absent from `functl help` and using it is the
+same usage error (exit 2, `unknown command` / `unknown flag`) as a misspelt one. sshd does
+no gating of its own.
+
+- **Any push key:** `repo list|show|create|rename|describe|set-head|set|hooks|delete`,
+  `mirror sync` and `cache flush <repo>` (the repo is required).
+- **Admins only:** `key …`, `trash …`, `log`, `status`, `config reload`, `reindex`,
+  `repo visibility|lock|unlock`, `repo list --all`, `repo create --unlisted`,
+  `mirror list|add|del|convert`, `cache flush` with no repo, and the `path` row of
+  `repo show`.
+- Someone who is not an admin may change, rename or delete a repository only if they may
+  push to it (§8, `githost.Service.CanPush`): not a locked repo, not a mirror, and not one
+  whose `.push-keys` omits their key. So `repo lock` freezes a repository's settings as
+  well as its refs. Creating a repository needs no more than a push does.
 
 Implemented (M2):
 
