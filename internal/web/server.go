@@ -72,7 +72,8 @@ type Server struct {
 	pages     map[string]*template.Template
 	chromaCSS []byte
 	started   time.Time
-	graphs    graphIndex // commit-graph index builds (graphindex.go)
+	graphs    graphIndex      // commit-graph index builds (graphindex.go)
+	lastJobs  lastChangeIndex // background walks dating tree entries (lastchange.go)
 }
 
 // New builds the server and its routes.

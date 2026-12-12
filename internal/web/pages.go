@@ -317,7 +317,10 @@ func (p *repoPage) setTitle(what string) {
 
 type treePage struct {
 	repoPage
-	Entries     []treeEntry
+	Entries []treeEntry
+	// LastPending: some entries' last commits are still being worked out
+	// (a long history); a later view has them.
+	LastPending bool
 	Latest      *object.Commit
 	Readme      template.HTML
 	ReadmeName  string
@@ -366,7 +369,8 @@ func (s *Server) treeView(c *gin.Context, name, rawPath string, summary bool) {
 	for i, e := range entries {
 		entryNames[i] = e.Name
 	}
-	last := s.lastChanges(c.Request.Context(), r, name, commit, fpath, entryNames)
+	last, pending := s.lastChanges(c.Request.Context(), r, name, commit, fpath, entryNames)
+	data.LastPending = pending
 	for i := range entries {
 		entries[i].Last = last[entries[i].Name]
 	}
