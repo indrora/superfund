@@ -183,3 +183,79 @@ func TestNextDueWithoutStore(t *testing.T) {
 		}
 	}
 }
+
+// The startup sweep makes a mirror due at once when it was left out of
+// step, even though its stored next sync is a cadence away: after a failed
+// sync, or one a shutdown cut short. A mirror in step is left to its
+// schedule.
+func TestSweepMarksMirrorsBehind(t *testing.T) {
+	e := newEnv(t)
+	a := e.commit("a", plumbing.ZeroHash, e.clock)
+	e.setUp("refs/heads/main", a)
+	s := e.service("mirror", "other")
+	now := time.Now()
+	put := func(name string, st State) {
+		t.Helper()
+		if err := e.store.Put(store.KeyMirrorState(name), st, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// "mirror" was being synced when the server stopped; "other" is fine.
+	put("mirror", State{LastAttempt: now.Add(-time.Minute), NextSync: now.Add(23 * time.Hour), LastError: "context canceled"})
+	put("other", State{LastAttempt: now.Add(-time.Minute), LastSuccess: now.Add(-time.Minute), NextSync: now.Add(23 * time.Hour)})
+
+	if got := s.nextDue(now); got != "" {
+		t.Fatalf("before the sweep nextDue = %q, want nothing due", got)
+	}
+	behind, total := s.sweep(now)
+	if len(behind) != 1 || behind[0] != "mirror" || total != 2 {
+		t.Fatalf("sweep = %v of %d, want [mirror] of 2", behind, total)
+	}
+	if got := s.nextDue(now); got != "mirror" {
+		t.Fatalf("after the sweep nextDue = %q, want mirror", got)
+	}
+
+	// The sync it asked for settles it: the mirror isn't due again.
+	if _, _, err := s.SyncNow(context.Background(), "mirror", events.SystemActor); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.nextDue(now); got != "" {
+		t.Errorf("after the sync nextDue = %q, want nothing due", got)
+	}
+	if st, _ := s.State("mirror"); st.LastError != "" || st.LastSuccess.IsZero() {
+		t.Errorf("state after the sync = %+v", st)
+	}
+	if got := e.refs()["refs/heads/main"]; got != a.String()[:7] {
+		t.Errorf("main = %q, want %s", got, a.String()[:7])
+	}
+}
+
+// Run sweeps before it schedules: a mirror whose last sync failed is
+// synced straight away at startup, not a cadence later.
+func TestRunSweepsAtStartup(t *testing.T) {
+	e := newEnv(t)
+	e.setUp("refs/heads/main", e.commit("a", plumbing.ZeroHash, e.clock))
+	s := e.service("mirror")
+	now := time.Now()
+	failed := State{LastAttempt: now.Add(-time.Minute), NextSync: now.Add(23 * time.Hour), LastError: "context canceled"}
+	if err := e.store.Put(store.KeyMirrorState("mirror"), failed, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	ran := make(chan struct{})
+	go func() { s.Run(ctx); close(ran) }()
+	defer func() { stop(); <-ran }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if st, _ := s.State("mirror"); !st.LastSuccess.IsZero() && st.LastError == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			st, _ := s.State("mirror")
+			t.Fatalf("the mirror wasn't synced at startup; state %+v", st)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
