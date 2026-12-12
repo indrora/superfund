@@ -33,8 +33,12 @@ const MaxLines = 20_000
 // ErrTooLong is returned by Highlight for text of more than MaxLines lines.
 var ErrTooLong = errors.New("render: too many lines to show")
 
-// StyleName is the chroma style used for code. Light, to match the UI.
-const StyleName = "github"
+// StyleName is the chroma style used for code in the UI's light scheme,
+// DarkStyleName the one used in its dark scheme.
+const (
+	StyleName     = "github"
+	DarkStyleName = "github-dark"
+)
 
 var formatter = chromahtml.New(
 	chromahtml.WithClasses(true), // CSS classes, so the strict CSP needs no inline styles
@@ -44,10 +48,30 @@ var formatter = chromahtml.New(
 	chromahtml.TabWidth(4),
 )
 
-// HighlightCSS returns the stylesheet for highlighted code.
+// HighlightCSS returns the stylesheet for highlighted code: the light
+// style and the dark one, each under a media query so that exactly one
+// applies, following the UI's own dark scheme (static/style.css).
+//
+// The two are kept apart rather than layering dark over light: the styles
+// don't colour the same set of tokens, and a token only the light style
+// colours would keep its dark-on-white colour on a dark page.
 func HighlightCSS() []byte {
 	var b bytes.Buffer
+	// styles.Get falls back to a default style for an unknown name. A
+	// light fallback as the dark style would be unreadable, so without a
+	// dark style the light one serves both schemes, unwrapped.
+	dark, ok := styles.Registry[DarkStyleName]
+	if !ok || dark == nil {
+		_ = formatter.WriteCSS(&b, styles.Get(StyleName))
+		return b.Bytes()
+	}
+	// "not all and (…dark)" rather than "(…light)": a browser without the
+	// feature then gets the light style instead of none.
+	b.WriteString("@media not all and (prefers-color-scheme: dark) {\n")
 	_ = formatter.WriteCSS(&b, styles.Get(StyleName))
+	b.WriteString("}\n@media (prefers-color-scheme: dark) {\n")
+	_ = formatter.WriteCSS(&b, dark)
+	b.WriteString("}\n")
 	return b.Bytes()
 }
 

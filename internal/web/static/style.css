@@ -1,25 +1,143 @@
-/* Superfund web UI. Light, dense, boxy: somewhere between cgit and GitHub.
+/* Superfund web UI. Dense, boxy, light or dark: somewhere between cgit and GitHub.
    Built on Open Props variables (vendor/open-props.min.css); no inline
    styles anywhere, because the CSP forbids them. */
 
+/* Colours. Every rule below takes its colours from these variables and
+   never from the palette directly, so the dark scheme further down only
+   has to give them new values. The page follows the browser's or the
+   system's light/dark setting; there is no switch. */
 :root {
   --fg: var(--gray-9);
+  --fg-soft: var(--gray-8);
   --muted: var(--gray-6);
+  --faint: var(--gray-5);
   --bg: #fff;
   --bg-soft: var(--gray-0);
+  --bg-hover: var(--gray-1);
+  --bg-strong: var(--gray-2);
+  --row-hover: #f6f8fa80;
   --line: var(--gray-3);
+  --line-soft: var(--gray-2);
   --link: var(--blue-7);
   --accent: var(--blue-6);
+  --on-primary: #fff;
+
+  /* diffs */
+  --add-fg: var(--green-8);
+  --del-fg: var(--red-8);
   --add-bg: #e6ffec;
   --add-ln: #ccffd8;
   --del-bg: #ffebe9;
   --del-ln: #ffd7d5;
   --hunk-bg: #ddf4ff;
+
+  /* highlights: search hits, the line a link points at, and the
+     checkerboard behind images */
+  --mark-bg: #fff2a8;
+  --target-bg: #fff8c5;
+  --check-a: #f6f8fa;
+  --check-b: #fff;
+
+  /* tinted labels (badges, ref labels, signatures, file statuses):
+     background, a stronger background, border and text of each hue */
+  --blue-bg: var(--blue-0);
+  --blue-bg2: var(--blue-1);
+  --blue-line: var(--blue-3);
+  --blue-fg: var(--blue-8);
+  --green-bg: var(--green-0);
+  --green-bg2: var(--green-1);
+  --green-line: var(--green-4);
+  --green-fg: var(--green-9);
+  --red-bg: var(--red-0);
+  --red-bg2: var(--red-1);
+  --red-line: var(--red-4);
+  --red-fg: var(--red-9);
+  --yellow-bg: var(--yellow-0);
+  --yellow-line: var(--yellow-4);
+  --yellow-fg: var(--yellow-9);
+  --orange-bg: var(--orange-0);
+  --orange-line: var(--orange-3);
+  --orange-fg: var(--orange-8);
+
+  /* commit graph lanes (.g0 to .g7) */
+  --g0: var(--blue-6);
+  --g1: var(--orange-6);
+  --g2: var(--teal-6);
+  --g3: var(--violet-6);
+  --g4: var(--pink-6);
+  --g5: var(--green-7);
+  --g6: var(--yellow-8);
+  --g7: var(--cyan-7);
+
   --radius: var(--radius-2);
   --mono:
     ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono",
     monospace;
   color-scheme: light;
+}
+
+/* The dark scheme. Its neutrals and diff colours sit close to GitHub's
+   dark theme, to go with the "github-dark" syntax colours that chroma.css
+   switches to under the same media query (internal/render). */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6edf3;
+    --fg-soft: #c9d1d9;
+    --muted: #8b949e;
+    --faint: #6e7681;
+    --bg: #0d1117;
+    --bg-soft: #161b22;
+    --bg-hover: #1f252d;
+    --bg-strong: #2a313a;
+    --row-hover: #ffffff0a;
+    --line: #30363d;
+    --line-soft: #21262d;
+    --link: #58a6ff;
+    --accent: #58a6ff;
+
+    --add-fg: #3fb950;
+    --del-fg: #f85149;
+    --add-bg: #12261e;
+    --add-ln: #1c4428;
+    --del-bg: #2a1416;
+    --del-ln: #542426;
+    --hunk-bg: #121d2f;
+
+    --mark-bg: #5c4a00;
+    --target-bg: #3a3000;
+    --check-a: #161b22;
+    --check-b: #0d1117;
+
+    --blue-bg: #121d2f;
+    --blue-bg2: #172a45;
+    --blue-line: #1f4b87;
+    --blue-fg: #79c0ff;
+    --green-bg: #12261e;
+    --green-bg2: #17341f;
+    --green-line: #1f6f3a;
+    --green-fg: #56d364;
+    --red-bg: #2a1416;
+    --red-bg2: #3c1a1c;
+    --red-line: #8e2a2a;
+    --red-fg: #ff7b72;
+    --yellow-bg: #2b2206;
+    --yellow-line: #7a5c00;
+    --yellow-fg: #e3b341;
+    --orange-bg: #2d1a08;
+    --orange-line: #8a4a10;
+    --orange-fg: #f0883e;
+
+    --g0: var(--blue-4);
+    --g1: var(--orange-4);
+    --g2: var(--teal-4);
+    --g3: var(--violet-4);
+    --g4: var(--pink-4);
+    --g5: var(--green-4);
+    --g6: var(--yellow-4);
+    --g7: var(--cyan-4);
+
+    color-scheme: dark;
+  }
 }
 
 * {
@@ -102,7 +220,7 @@ header.site nav a {
 }
 header.site nav a[aria-current] {
   color: var(--fg);
-  background: var(--gray-2);
+  background: var(--bg-strong);
 }
 
 form.sitesearch {
@@ -133,7 +251,7 @@ form.searchform input {
   font-size: 13px;
 }
 .error-msg {
-  color: var(--red-8);
+  color: var(--del-fg);
 }
 .box.help {
   padding: 4px var(--size-4);
@@ -156,14 +274,14 @@ table.hits td.ln {
   user-select: none;
 }
 table.hits td.ln a {
-  color: var(--gray-5);
+  color: var(--faint);
 }
 table.hits td.text {
   white-space: pre;
   padding-left: 8px;
 }
 mark {
-  background: #fff2a8;
+  background: var(--mark-bg);
   color: inherit;
   border-radius: 2px;
 }
@@ -233,9 +351,9 @@ h2.section {
   font-weight: 500;
 }
 .badge.warn {
-  color: var(--orange-8);
-  border-color: var(--orange-3);
-  background: var(--orange-0);
+  color: var(--orange-fg);
+  border-color: var(--orange-line);
+  background: var(--orange-bg);
 }
 .badge.ev {
   font-family: var(--mono);
@@ -260,13 +378,13 @@ button.button {
   white-space: nowrap;
 }
 .button:hover {
-  background: var(--gray-1);
+  background: var(--bg-hover);
   text-decoration: none;
 }
 .button.primary {
   background: var(--green-7);
   border-color: var(--green-8);
-  color: #fff;
+  color: var(--on-primary);
 }
 .button.primary:hover {
   background: var(--green-8);
@@ -403,7 +521,7 @@ sf-copy input {
 .error h1 {
   font-size: 40px;
   margin: 0;
-  color: var(--gray-5);
+  color: var(--faint);
 }
 pre.cmd {
   display: inline-block;
@@ -428,14 +546,14 @@ table.list th {
 }
 table.list td {
   padding: 5px 12px;
-  border-top: 1px solid var(--gray-2);
+  border-top: 1px solid var(--line-soft);
   vertical-align: top;
 }
 table.list tr:first-child td {
   border-top: 0;
 }
 table.list tr:hover td {
-  background: #f6f8fa80;
+  background: var(--row-hover);
 }
 table.list td.name {
   white-space: nowrap;
@@ -505,12 +623,21 @@ table.events td.msg {
 .i-sub {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='2' width='14' height='12' rx='2' fill='none' stroke='%2359636e' stroke-width='1.5'/%3E%3Cpath d='M5 8h6' stroke='%2359636e' stroke-width='1.5'/%3E%3C/svg%3E");
 }
+/* The file and submodule glyphs are a fixed grey, too dim on a dark page. */
+@media (prefers-color-scheme: dark) {
+  .i-file {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%238b949e' d='M2 1.75C2 .784 2.784 0 3.75 0h6.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16h-9.5A1.75 1.75 0 0 1 2 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h9.5a.25.25 0 0 0 .25-.25V6h-2.75A1.75 1.75 0 0 1 9 4.25V1.5Zm6.75.062V4.25c0 .138.112.25.25.25h2.688l-.011-.013-2.914-2.914-.013-.011Z'/%3E%3C/svg%3E");
+  }
+  .i-sub {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='2' width='14' height='12' rx='2' fill='none' stroke='%238b949e' stroke-width='1.5'/%3E%3Cpath d='M5 8h6' stroke='%238b949e' stroke-width='1.5'/%3E%3C/svg%3E");
+  }
+}
 
 .commitbar {
   display: flex;
   align-items: center;
   gap: var(--size-2);
-  background: var(--blue-0);
+  background: var(--blue-bg);
   border-bottom: 1px solid var(--line);
   padding: 8px 12px;
   font-size: 13px;
@@ -546,7 +673,7 @@ table.events td.msg {
 .image {
   padding: var(--size-4);
   text-align: center;
-  background: repeating-conic-gradient(#f6f8fa 0 25%, #fff 0 50%) 50% / 20px
+  background: repeating-conic-gradient(var(--check-a) 0 25%, var(--check-b) 0 50%) 50% / 20px
     20px;
 }
 .image img {
@@ -576,10 +703,10 @@ table.events td.msg {
 .code td.lntd:first-child pre {
   padding: 0 8px 0 12px;
   text-align: right;
-  color: var(--gray-5);
+  color: var(--faint);
 }
 .code td.lntd:first-child a {
-  color: var(--gray-5);
+  color: var(--faint);
 }
 .code td.lntd:first-child a:hover {
   color: var(--fg);
@@ -595,7 +722,7 @@ table.events td.msg {
 }
 .code .line:target,
 .code span:target {
-  background: #fff8c5;
+  background: var(--target-bg);
 }
 
 pre.plain {
@@ -621,7 +748,7 @@ pre.plain {
 }
 .markdown h1,
 .markdown h2 {
-  border-bottom: 1px solid var(--gray-2);
+  border-bottom: 1px solid var(--line-soft);
   padding-bottom: 0.3em;
 }
 .markdown h1 {
@@ -641,7 +768,7 @@ pre.plain {
   line-height: 1.25;
 }
 .markdown code {
-  background: var(--gray-1);
+  background: var(--bg-hover);
   padding: 0.15em 0.35em;
   border-radius: var(--radius);
   font-size: 85%;
@@ -715,7 +842,7 @@ pre.plain {
   margin: 8px 0 0;
   white-space: pre-wrap;
   font-size: 13px;
-  color: var(--gray-8);
+  color: var(--fg-soft);
 }
 .commit dl.meta {
   display: grid;
@@ -736,10 +863,10 @@ pre.plain {
   font-size: 13px;
 }
 .add {
-  color: var(--green-8);
+  color: var(--add-fg);
 }
 .del {
-  color: var(--red-8);
+  color: var(--del-fg);
 }
 ol.filelist {
   list-style: none;
@@ -754,19 +881,19 @@ ol.filelist {
   letter-spacing: 0.03em;
   padding: 0 6px;
   border-radius: var(--radius);
-  background: var(--gray-2);
+  background: var(--bg-strong);
 }
 .status.added {
-  background: var(--green-1);
-  color: var(--green-9);
+  background: var(--green-bg2);
+  color: var(--green-fg);
 }
 .status.deleted {
-  background: var(--red-1);
-  color: var(--red-9);
+  background: var(--red-bg2);
+  color: var(--red-fg);
 }
 .status.renamed {
-  background: var(--blue-1);
-  color: var(--blue-9);
+  background: var(--blue-bg2);
+  color: var(--blue-fg);
 }
 
 .file {
@@ -785,7 +912,7 @@ table.diff td {
 table.diff td.ln {
   width: 1%;
   text-align: right;
-  color: var(--gray-5);
+  color: var(--faint);
   user-select: none;
   min-width: 40px;
 }
@@ -793,7 +920,7 @@ table.diff td .sign {
   user-select: none;
   display: inline-block;
   width: 1.2em;
-  color: var(--gray-6);
+  color: var(--muted);
 }
 table.diff tr.add td {
   background: var(--add-bg);
@@ -830,7 +957,7 @@ table.graph tr:hover td {
 table.graph tr:hover td.msg,
 table.graph tr:hover td.who,
 table.graph tr:hover td.when {
-  background: #f6f8fa80;
+  background: var(--row-hover);
 }
 table.graph td.graph {
   padding: 0 4px 0 8px;
@@ -880,28 +1007,28 @@ svg.graph-defs {
   overflow: hidden;
 }
 .g0 {
-  color: var(--blue-6);
+  color: var(--g0);
 }
 .g1 {
-  color: var(--orange-6);
+  color: var(--g1);
 }
 .g2 {
-  color: var(--teal-6);
+  color: var(--g2);
 }
 .g3 {
-  color: var(--violet-6);
+  color: var(--g3);
 }
 .g4 {
-  color: var(--pink-6);
+  color: var(--g4);
 }
 .g5 {
-  color: var(--green-7);
+  color: var(--g5);
 }
 .g6 {
-  color: var(--yellow-8);
+  color: var(--g6);
 }
 .g7 {
-  color: var(--cyan-7);
+  color: var(--g7);
 }
 
 .reflabel {
@@ -909,31 +1036,31 @@ svg.graph-defs {
   font: 500 11px/17px var(--mono);
   padding: 0 6px;
   margin-right: 6px;
-  border: 1px solid var(--blue-3);
+  border: 1px solid var(--blue-line);
   border-radius: 2em;
-  background: var(--blue-0);
-  color: var(--blue-8);
+  background: var(--blue-bg);
+  color: var(--blue-fg);
   vertical-align: 1px;
 }
 table.list td.msg a.reflabel {
-  color: var(--blue-8);
+  color: var(--blue-fg);
 }
 .reflabel.head {
-  border-color: var(--green-4);
-  background: var(--green-0);
-  color: var(--green-9);
+  border-color: var(--green-line);
+  background: var(--green-bg);
+  color: var(--green-fg);
   font-weight: 700;
 }
 table.list td.msg a.reflabel.head {
-  color: var(--green-9);
+  color: var(--green-fg);
 }
 .reflabel.tag {
-  border-color: var(--yellow-4);
-  background: var(--yellow-0);
-  color: var(--yellow-9);
+  border-color: var(--yellow-line);
+  background: var(--yellow-bg);
+  color: var(--yellow-fg);
 }
 table.list td.msg a.reflabel.tag {
-  color: var(--yellow-9);
+  color: var(--yellow-fg);
 }
 .reflabel:hover {
   text-decoration: none;
@@ -957,15 +1084,15 @@ details.sig > summary {
 }
 .sig.verified,
 details.sig.verified > summary {
-  color: var(--green-9);
-  border-color: var(--green-4);
-  background: var(--green-0);
+  color: var(--green-fg);
+  border-color: var(--green-line);
+  background: var(--green-bg);
 }
 .sig.bad,
 details.sig.bad > summary {
-  color: var(--red-9);
-  border-color: var(--red-4);
-  background: var(--red-0);
+  color: var(--red-fg);
+  border-color: var(--red-line);
+  background: var(--red-bg);
 }
 td.sigcell {
   width: 1px;
