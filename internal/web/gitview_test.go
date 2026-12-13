@@ -61,8 +61,10 @@ func TestLastChangesNotCachedOnReadError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s.lastChanges(context.Background(), r, "demo", c, "", []string{"a"})
-	var cached map[string]*lastChange
+	if _, pending := s.lastChanges(context.Background(), r, "demo", c, "", []string{"a"}); pending {
+		t.Error("a walk that can't go on was reported as pending")
+	}
+	var cached lastChangeSet
 	if err := st.Get(store.KeyLastChange("demo", h.String(), ""), &cached); err == nil {
 		t.Errorf("incomplete walk was cached: %v", cached)
 	}

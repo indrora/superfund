@@ -14,7 +14,6 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/indrora/superfund/internal/gitutil"
-	"github.com/indrora/superfund/internal/store"
 )
 
 // Read-side limits. These keep one request from walking an unbounded amount
@@ -22,8 +21,6 @@ import (
 const (
 	// maxBlobView is the largest blob shown inline; bigger ones link to raw.
 	maxBlobView = 4 << 20
-	// lastChangeWalk bounds the history walked to date a tree's entries.
-	lastChangeWalk = 2000
 	// commitsPerPage on the commits page.
 	commitsPerPage = 50
 	// maxCommitsSkip bounds pagination depth (page * commitsPerPage).
@@ -193,89 +190,6 @@ func listTree(c *object.Commit, dir string) ([]treeEntry, error) {
 		return out[i].Name < out[j].Name
 	})
 	return out, nil
-}
-
-// subtreeHashes maps entry name → hash for dir in c's tree. A missing dir
-// gives an empty map (the dir didn't exist in that commit).
-func subtreeHashes(c *object.Commit, dir string) map[string]plumbing.Hash {
-	out := map[string]plumbing.Hash{}
-	t, err := c.Tree()
-	if err != nil {
-		return out
-	}
-	if dir != "" {
-		if t, err = t.Tree(dir); err != nil {
-			return out
-		}
-	}
-	for _, e := range t.Entries {
-		out[e.Name] = e.Hash
-	}
-	return out
-}
-
-// lastChanges finds, for each entry of dir, the newest commit (following
-// first parents from c) that changed it. The walk is bounded by
-// lastChangeWalk commits; entries not resolved by then are left out.
-// Results are cached by commit and dir, which never go stale: also when the
-// bound was hit, since the same walk would stop at the same place again.
-// Only a walk cut short by the request ending or by an unreadable parent
-// isn't remembered.
-func (s *Server) lastChanges(ctx context.Context, r *git.Repository, repoName string, c *object.Commit, dir string, names []string) map[string]*lastChange {
-	key := store.KeyLastChange(repoName, c.Hash.String(), dir)
-	cached := map[string]*lastChange{}
-	if s.opts.Store != nil {
-		if err := s.opts.Store.Get(key, &cached); err == nil {
-			return cached
-		}
-	}
-
-	want := make(map[string]bool, len(names))
-	for _, n := range names {
-		want[n] = true
-	}
-	out := make(map[string]*lastChange, len(names))
-	dirWalker := gitutil.NewPathWalker(r.Storer, dir)
-	cur := c
-	for i := 0; i < lastChangeWalk && len(want) > 0; i++ {
-		if ctx.Err() != nil {
-			return out // not cached: a later request may get further
-		}
-		var parent *object.Commit
-		if cur.NumParents() > 0 {
-			p, err := cur.Parent(0)
-			if err != nil {
-				// Can't read further back (a missing or damaged object, or
-				// a read error). Show what was found, but don't cache it:
-				// the answer is incomplete and a later read may succeed.
-				s.log.Debug("last changes: stopped on parent", "repo", repoName, "commit", cur.Hash.String(), "err", err)
-				return out
-			}
-			parent = p
-		}
-		// Most commits don't touch this directory at all: comparing its
-		// tree hash settles that without reading the entries.
-		if parent == nil || !dirWalker.Same(cur, parent) {
-			curHashes, parentHashes := subtreeHashes(cur, dir), map[string]plumbing.Hash{}
-			if parent != nil {
-				parentHashes = subtreeHashes(parent, dir)
-			}
-			for n := range want {
-				if parent == nil || curHashes[n] != parentHashes[n] {
-					out[n] = &lastChange{Hash: cur.Hash.String(), Subject: subject(cur.Message), When: cur.Committer.When}
-					delete(want, n)
-				}
-			}
-		}
-		if parent == nil {
-			break
-		}
-		cur = parent
-	}
-	if s.opts.Store != nil {
-		_ = s.opts.Store.Put(key, out, 0)
-	}
-	return out
 }
 
 // subject is the first line of a commit message.

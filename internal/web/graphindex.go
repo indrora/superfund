@@ -680,17 +680,26 @@ func layoutAbove(order []*object.Commit, nextColor int, reserve []graphJoin) ([]
 
 // Listen keeps cached commit graphs current with pushes until ctx ends. It
 // is an optimisation: a page that finds its view stale updates it too.
+// The server's other background work (lastchange.go) also runs under ctx
+// and is waited for here.
 func (s *Server) Listen(ctx context.Context, sub *events.Subscription) {
 	s.graphs.mu.Lock()
 	s.graphs.ctx = ctx
 	s.graphs.mu.Unlock()
+	s.lastJobs.mu.Lock()
+	s.lastJobs.ctx = ctx
+	s.lastJobs.mu.Unlock()
 	defer func() {
-		// Let running builds stop (their context is ctx) before the store
-		// closes under them.
+		// Let running builds and walks stop (their context is ctx) before
+		// the store closes under them.
 		s.graphs.mu.Lock()
 		s.graphs.closed = true
 		s.graphs.mu.Unlock()
+		s.lastJobs.mu.Lock()
+		s.lastJobs.closed = true
+		s.lastJobs.mu.Unlock()
 		s.graphs.wg.Wait()
+		s.lastJobs.wg.Wait()
 	}()
 	for {
 		select {

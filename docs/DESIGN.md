@@ -849,9 +849,12 @@ Gin's router may not accept `:name` and `:name.git` / `:name.bundle` as siblings
   `<sf-copy>` (copy button on clone URLs). Without JS the page shows absolute UTC times
   and select-on-focus inputs. The ref picker and clone menu are `<details>`, no JS.
 - **Tree pages** show the last commit touching each entry, from a first-parent walk
-  bounded at 2000 commits, cached in Badger under `cache/c/<repo>/lastchange/<commit>/<dir>`
-  (immutable, so never invalidated; dropped with the repo's cache). Incomplete walks
-  aren't cached.
+  cached in Badger under `cache/c/<repo>/lastchanges/<commit>/<dir>` (immutable, so never
+  invalidated; dropped with the repo's cache). A page view walks at most 2000 commits.
+  If entries are still undated then, the page shows what it has and says so, and a
+  background walk (two at a time, progress saved every 10,000 commits) finishes the
+  job for the next view. A walk stopped by a read error or by the request ending isn't
+  cached.
 - **Raw:** text is `text/plain; charset=utf-8`, PNG/JPEG/GIF/WebP/ICO/BMP get their image
   type, anything else is an `application/octet-stream` attachment. SVG is deliberately
   not served as an image. Raw responses carry `CSP: sandbox; default-src 'none'`.

@@ -26,6 +26,7 @@
     </tbody>
   </table>
 </div>
+{{if .LastPending}}<p class="muted">Some entries last changed a long way back in this history; their commits are still being looked up. Reload in a moment to see them.</p>{{end}}
 {{if .Readme}}
 <article class="box readme">
   <header><span class="i-file"></span> {{.ReadmeName}}</header>
