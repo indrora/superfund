@@ -654,6 +654,12 @@ tips are deduplicated by zoekt anyway. The cap is configurable down from 64 but 
 - Each mirror's cadence is its own `cadence`, else `repos.mirror_cadence`, with ±10% jitter.
 - `mirror/<name>/state.last_sync` survives restarts, so a server that was down syncs
   overdue mirrors at startup, staggered.
+- **Startup sweep.** The scheduler's first act is to check every configured mirror and
+  mark each one that isn't *in sync* (never synced, last sync failed, or overdue) as due
+  now. A failed sync is otherwise not retried until a full cadence later, and a sync cut
+  short by a shutdown counts as failed, so without the sweep a restart could leave a
+  mirror out of sync for up to a day. The sweep logs what it found; the syncs then start
+  one per tick like any others.
 - One sync per mirror at a time. Every sync, whether the scheduler, `functl mirror sync` or
   `functl mirror add` asked for it, is a task of the mirror service: asking for a mirror
   that is already syncing joins that sync rather than starting another. Syncs run under the

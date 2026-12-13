@@ -57,6 +57,10 @@ type Service struct {
 	// or saved, the mirror would look never-synced and be picked on every
 	// tick, ahead of every other mirror.
 	next map[string]time.Time
+	// behind holds the mirrors the startup sweep found out of step (see
+	// sweep). Each counts as due at once, whatever its stored next sync,
+	// until a sync of it starts.
+	behind map[string]bool
 
 	// Every sync runs under ctx, not its caller's context, so an admin's
 	// session ending doesn't cancel a sync it started. cancel ends them all
@@ -84,17 +88,22 @@ func New(opts Options) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{opts: opts, log: opts.Log, running: map[string]*run{}, next: map[string]time.Time{},
-		ctx: ctx, cancel: cancel}, nil
+		behind: map[string]bool{}, ctx: ctx, cancel: cancel}, nil
 }
 
 // Run schedules syncs until ctx ends, then cancels every sync in progress,
 // however it was started, and waits for them. The mirror list and cadences
 // are read from the config on every tick, so reloads apply without a
-// restart.
+// restart. It begins with a sweep for mirrors left out of step.
 func (s *Service) Run(ctx context.Context) {
 	stop := context.AfterFunc(ctx, s.cancel)
 	defer stop()
 	defer s.shutdown() // runs before stop: defers are last in, first out
+	if behind, total := s.sweep(time.Now()); len(behind) > 0 {
+		s.log.Info("mirror: startup sweep: syncing the mirrors that are behind", "behind", behind, "mirrors", total)
+	} else if total > 0 {
+		s.log.Info("mirror: startup sweep: every mirror is in step", "mirrors", total)
+	}
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	for {
@@ -111,16 +120,57 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-// nextDue picks the most overdue mirror that isn't already syncing.
+// sweep marks every configured mirror that isn't in step with its upstream
+// as due now, and returns their names (sorted) and the number of mirrors.
+// It is what Run does first.
+//
+// Without it, only a mirror past its stored next sync is picked up after a
+// restart. That misses a mirror whose last sync failed, and in particular
+// one whose sync the previous shutdown cut short: both were given a next
+// sync a whole cadence away when they failed, so they would sit out of
+// sync until then.
+//
+// The scheduler still starts them one per tick, so a server with many
+// mirrors behind doesn't fetch them all at the same moment.
+func (s *Service) sweep(now time.Time) (behind []string, total int) {
+	cfg := s.opts.Config()
+	if cfg == nil {
+		return nil, 0
+	}
+	for i := range cfg.Repos.Mirror {
+		name := cfg.Repos.Mirror[i].Name
+		// An unreadable state reads as zero: never synced, so behind.
+		st, _ := s.State(name)
+		if status, _ := st.Status(now, false); status != InSync {
+			behind = append(behind, name)
+		}
+	}
+	sort.Strings(behind)
+	s.mu.Lock()
+	for _, name := range behind {
+		s.behind[name] = true
+	}
+	s.mu.Unlock()
+	return behind, len(cfg.Repos.Mirror)
+}
+
+// nextDue picks the most overdue mirror that isn't already syncing. A
+// mirror the startup sweep found behind is as overdue as one never synced.
 func (s *Service) nextDue(now time.Time) string {
 	cfg := s.opts.Config()
 	best, bestAt := "", time.Time{}
 	for i := range cfg.Repos.Mirror {
 		name := cfg.Repos.Mirror[i].Name
 		s.mu.Lock()
-		busy, tried := s.running[name] != nil, s.next[name]
+		busy, tried, behind := s.running[name] != nil, s.next[name], s.behind[name]
 		s.mu.Unlock()
 		if busy {
+			continue
+		}
+		if behind {
+			if best == "" || !bestAt.IsZero() {
+				best, bestAt = name, time.Time{}
+			}
 			continue
 		}
 		// An unreadable state reads as zero; sync reports and replaces it,
@@ -191,6 +241,8 @@ func (s *Service) start(name string, actor events.Actor) (r *run, started bool, 
 	}
 	r = &run{done: make(chan struct{})}
 	s.running[name] = r
+	// Whoever asked for it, this sync is the one the sweep wanted.
+	delete(s.behind, name)
 	// Added under mu, after the stopped check: shutdown sets stopped
 	// under mu before it waits, so no Add can race its Wait.
 	s.wg.Add(1)
@@ -381,6 +433,7 @@ func (s *Service) List() []Status {
 func (s *Service) Forget(name string) error {
 	s.mu.Lock()
 	delete(s.next, name)
+	delete(s.behind, name)
 	s.mu.Unlock()
 	return s.opts.Store.Delete(store.KeyMirrorState(name))
 }
