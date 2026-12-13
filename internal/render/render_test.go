@@ -82,6 +82,28 @@ func TestHighlight(t *testing.T) {
 	}
 }
 
+// The highlight stylesheet carries a light and a dark style, each inside
+// its own media query, so one never shows through the other.
+func TestHighlightCSSSchemes(t *testing.T) {
+	css := string(HighlightCSS())
+	light := strings.Index(css, "@media not all and (prefers-color-scheme: dark) {")
+	dark := strings.Index(css, "@media (prefers-color-scheme: dark) {")
+	if light != 0 || dark <= light {
+		t.Fatalf("media queries at %d (light) and %d (dark); want light first, at the start", light, dark)
+	}
+	for name, part := range map[string]string{"light": css[light:dark], "dark": css[dark:]} {
+		if !strings.Contains(part, ".chroma") {
+			t.Errorf("no chroma rules in the %s part", name)
+		}
+		if open, shut := strings.Count(part, "{"), strings.Count(part, "}"); open != shut {
+			t.Errorf("%s part: %d opening braces, %d closing", name, open, shut)
+		}
+	}
+	if css[light:dark] == strings.Replace(css[dark:], "@media (prefers-color-scheme: dark) {", "@media not all and (prefers-color-scheme: dark) {", 1) {
+		t.Error("the dark part is the light style again")
+	}
+}
+
 type chunk struct {
 	content string
 	op      fdiff.Operation

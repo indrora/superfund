@@ -832,6 +832,11 @@ Gin's router may not accept `:name` and `:name.git` / `:name.bundle` as siblings
 
 ### 14.2 Rendering and safety
 
+- **Light and dark.** The UI follows the browser's `prefers-color-scheme`; there is no
+  switch and no script involved. `style.css` takes every colour from variables defined
+  once for light and once, under the media query, for dark. `chroma.css` carries the
+  `github` and `github-dark` styles, each inside its own media query so exactly one
+  applies.
 - **Highlighting:** chroma v2, using CSS classes rather than inline styles. Files over 1 MiB
   or detected as binary are not highlighted and get a raw link.
 - **README:** goldmark (GFM) passed through bluemonday UGC policy. Relative links and
